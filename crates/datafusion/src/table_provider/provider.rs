@@ -31,7 +31,6 @@ use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use iceberg::arrow::schema_to_arrow_schema;
-use iceberg::spec::TableProperties;
 use iceberg::table::Table;
 use iceberg::{Catalog, TableIdent};
 
@@ -41,7 +40,6 @@ use crate::write::commit::IcebergCommitExec;
 use crate::write::exec::IcebergWriteExec;
 use crate::write::project::project_with_partition;
 use crate::write::repartition::repartition;
-use crate::write::sort::sort_by_partition;
 
 /// A DataFusion provider for an Iceberg base table. The source determines how
 /// to resolve a scan and whether the table can accept an append.
@@ -228,29 +226,8 @@ impl TableProvider for IcebergTableProvider {
         let repartitioned_plan =
             repartition(plan_with_partition, table.metadata_ref(), target_partitions)?;
 
-        // Apply sort node when it's not fanout mode
-        let fanout_enabled = table
-            .metadata()
-            .properties()
-            .get(TableProperties::PROPERTY_DATAFUSION_WRITE_FANOUT_ENABLED)
-            .map(|value| {
-                value.parse::<bool>().map_err(|e| {
-                    config_datafusion_err!(
-                        "Invalid value for {}, expected 'true' or 'false': {e}",
-                        TableProperties::PROPERTY_DATAFUSION_WRITE_FANOUT_ENABLED
-                    )
-                })
-            })
-            .transpose()?
-            .unwrap_or(TableProperties::PROPERTY_DATAFUSION_WRITE_FANOUT_ENABLED_DEFAULT);
-
-        let write_input = if fanout_enabled {
-            repartitioned_plan
-        } else {
-            sort_by_partition(repartitioned_plan)?
-        };
-
-        let write_plan = Arc::new(IcebergWriteExec::new(table.clone(), write_input));
+        let write_plan =
+            Arc::new(IcebergWriteExec::new(table.clone(), repartitioned_plan));
 
         // Merge the outputs of write_plan into one so we can commit all files together
         let coalesce_partitions = Arc::new(CoalescePartitionsExec::new(write_plan));

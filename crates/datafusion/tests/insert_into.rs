@@ -36,7 +36,7 @@ use iceberg::spec::{
     Transform, Type,
 };
 use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
-use iceberg_datafusion_test_tools::{FixtureCatalog, display_schema};
+use iceberg_datafusion_test_tools::{FixtureCatalog, IcebergTestHarness, display_schema};
 
 #[tokio::test]
 async fn test_insert_into() -> Result<(), Box<dyn Error>> {
@@ -537,42 +537,102 @@ async fn rejects_non_append_inserts() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-#[tokio::test]
-async fn partitioned_insert_sorts_only_for_clustered_writers()
--> Result<(), Box<dyn Error>> {
+/// Inserts four rows into a new table `t (id, cat)` written without fanout,
+/// partitioned by `transform` of `cat` if given, and returns the insert's plan and
+/// the rows read back.
+async fn insert_without_fanout(
+    transform: Option<Transform>,
+) -> Result<(String, String), Box<dyn Error>> {
     let fixtures = FixtureCatalog::try_new().await?;
-    let ctx = SessionContext::new();
-    let schema = Schema::builder()
-        .with_fields([NestedField::required(
-            1,
-            "id",
-            Type::Primitive(PrimitiveType::Int),
+    let mut table = fixtures
+        .table(
+            TableIdent::from_strs(["default", "t"])?,
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                        .into(),
+                    NestedField::required(2, "cat", Type::Primitive(PrimitiveType::Int))
+                        .into(),
+                ])
+                .build()?,
         )
-        .into()])
-        .build()?;
-    for (name, fanout) in [("clustered", false), ("fanout", true)] {
-        let ident = TableIdent::from_strs(["sales", name])?;
-        fixtures
-            .table(ident.clone(), schema.clone())
-            .partition_by("id", Transform::Identity)
-            .property(
-                TableProperties::PROPERTY_DATAFUSION_WRITE_FANOUT_ENABLED,
-                fanout.to_string(),
-            )
-            .create()
-            .await?;
-        let provider =
-            IcebergTableProvider::from_catalog(fixtures.catalog(), ident).await?;
-        let input = Arc::new(EmptyExec::new(provider.schema()));
-        let plan = provider
-            .insert_into(&ctx.state(), input, InsertOp::Append)
-            .await?;
-        let plan = displayable(plan.as_ref()).indent(false).to_string();
-        assert_eq!(
-            plan.contains("SortExec"),
-            !fanout,
-            "{name} write plan:\n{plan}"
-        );
+        .property("write.datafusion.fanout.enabled", "false");
+    if let Some(transform) = transform {
+        table = table.partition_by("cat", transform);
     }
+    table.create().await?;
+    let harness = IcebergTestHarness::builder()
+        .with_catalog(
+            "iceberg",
+            Arc::new(
+                IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                    .build()
+                    .await?,
+            ),
+        )
+        .build()
+        .await?;
+
+    let (plan, _) = harness
+        .query("INSERT INTO iceberg.default.t VALUES (1, 1), (2, 2), (3, 1), (4, 2)")
+        .await?;
+    let (_, rows) = harness
+        .query("SELECT * FROM iceberg.default.t ORDER BY id")
+        .await?;
+    Ok((plan, rows))
+}
+
+/// The clustered writer needs its input sorted by partition, so `IcebergWriteExec`
+/// requires that order and the optimizer adds the sort.
+#[tokio::test]
+async fn sorts_partitioned_writes_by_partition_without_fanout()
+-> Result<(), Box<dyn Error>> {
+    let (plan, rows) = insert_without_fanout(Some(Transform::Identity)).await?;
+
+    insta::assert_snapshot!(plan, @r#"
+    IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
+      IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+        SortExec: expr=[_partition@2 ASC], preserve_partitioning=[false]
+          ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+    insta::assert_snapshot!(rows, @r"
+    +----+-----+
+    | id | cat |
+    +----+-----+
+    | 1  | 1   |
+    | 2  | 2   |
+    | 3  | 1   |
+    | 4  | 2   |
+    +----+-----+
+    ");
+
+    Ok(())
+}
+
+/// An unpartitioned table has no partition column to sort by, so no sort is
+/// required.
+#[tokio::test]
+async fn inserts_into_an_unpartitioned_table_without_fanout() -> Result<(), Box<dyn Error>>
+{
+    let (plan, rows) = insert_without_fanout(None).await?;
+
+    insta::assert_snapshot!(plan, @r#"
+    IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
+      IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+        ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
+          DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+    insta::assert_snapshot!(rows, @r"
+    +----+-----+
+    | id | cat |
+    +----+-----+
+    | 1  | 1   |
+    | 2  | 2   |
+    | 3  | 1   |
+    | 4  | 2   |
+    +----+-----+
+    ");
+
     Ok(())
 }
