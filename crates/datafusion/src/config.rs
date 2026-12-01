@@ -15,9 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::fmt;
 use std::sync::{Arc, LazyLock};
 
-use datafusion::common::{config_namespace, extensions_options};
+use datafusion::common::{config_field, config_namespace, extensions_options};
 use datafusion::config::ConfigExtension;
 use datafusion::prelude::SessionConfig;
 use iceberg::arrow::{ArrowReaderOptions, ParquetReadOptions};
@@ -66,11 +67,44 @@ config_namespace! {
         /// split them across up to the session's target partitions.
         pub eager_file_planning: bool, default = false
         /// Maximum concurrent data files per output partition. Zero is treated as one.
-        pub data_file_concurrency_limit: usize, default = 1
+        /// Set to `auto` to use Iceberg's execution-host parallelism.
+        pub data_file_concurrency_limit: DataFileConcurrencyLimit, default = DataFileConcurrencyLimit::default()
         /// Iceberg-specific Parquet range-read and index settings.
         pub parquet: IcebergParquetConfig, default = IcebergParquetConfig::default()
     }
 }
+
+/// Maximum concurrent data files read by each scan partition.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DataFileConcurrencyLimit {
+    /// Let Iceberg choose the limit when it builds the reader.
+    Auto,
+    /// Read up to this many files concurrently. Zero is treated as one.
+    Fixed(usize),
+}
+
+impl Default for DataFileConcurrencyLimit {
+    fn default() -> Self {
+        Self::Fixed(1)
+    }
+}
+
+impl fmt::Display for DataFileConcurrencyLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auto => f.write_str("auto"),
+            Self::Fixed(limit) => write!(f, "{limit}"),
+        }
+    }
+}
+
+config_field!(DataFileConcurrencyLimit, value => {
+    if value.eq_ignore_ascii_case("auto") {
+        DataFileConcurrencyLimit::Auto
+    } else {
+        DataFileConcurrencyLimit::Fixed(datafusion::config::default_config_transform(value)?)
+    }
+});
 
 config_namespace! {
     /// Iceberg Parquet options under `iceberg.execution.parquet`.
@@ -125,12 +159,44 @@ pub(crate) fn arrow_reader_options(config: &SessionConfig) -> ArrowReaderOptions
         .with_preload_offset_index(io.preload_offset_index)
         .with_preload_page_index(io.preload_page_index)
         .build();
-    ArrowReaderOptions::builder()
+    let options = ArrowReaderOptions::builder()
         .with_batch_size(config.batch_size())
         .with_row_group_filtering_enabled(parquet.pruning)
         .with_row_selection_enabled(parquet.enable_page_index)
         .with_bloom_filter_enabled(parquet.bloom_filter_on_read)
-        .with_data_file_concurrency_limit(execution.data_file_concurrency_limit.max(1))
-        .with_parquet_options(parquet_options)
-        .build()
+        .with_parquet_options(parquet_options);
+    match execution.data_file_concurrency_limit {
+        DataFileConcurrencyLimit::Auto => options.build(),
+        DataFileConcurrencyLimit::Fixed(limit) => options
+            .with_data_file_concurrency_limit(limit.max(1))
+            .build(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use datafusion::prelude::SessionContext;
+
+    #[tokio::test]
+    async fn sql_can_delegate_file_concurrency_to_iceberg()
+    -> datafusion::error::Result<()> {
+        let ctx = SessionContext::new_with_config(
+            SessionConfig::new()
+                .with_option_extension(IcebergDataFusionConfig::default()),
+        );
+        let limit =
+            || arrow_reader_options(ctx.state().config()).data_file_concurrency_limit();
+        assert_eq!(limit(), Some(1));
+        for (value, expected) in [("4", Some(4)), ("'auto'", None), ("0", Some(1))] {
+            ctx.sql(&format!(
+                "SET iceberg.execution.data_file_concurrency_limit = {value}"
+            ))
+            .await?
+            .collect()
+            .await?;
+            assert_eq!(limit(), expected);
+        }
+        Ok(())
+    }
 }
