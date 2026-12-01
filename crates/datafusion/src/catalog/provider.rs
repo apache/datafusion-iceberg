@@ -23,9 +23,10 @@ use datafusion::common::config_err;
 use datafusion::error::Result;
 use futures::future::try_join_all;
 use iceberg::table::Table;
-use iceberg::{Catalog, TableIdent};
+use iceberg::{Catalog, SessionCatalog, SessionContext, TableIdent};
 
 use super::schema::IcebergSchemaProvider;
+use super::session::BoundCatalog;
 use crate::to_datafusion_error;
 
 /// Exposes Iceberg namespaces as DataFusion schemas.
@@ -42,6 +43,15 @@ impl IcebergCatalogProvider {
             catalog,
             fixed_tables: None,
         }
+    }
+
+    /// Binds a shared Iceberg session catalog to one application-supplied context.
+    /// Discovery, reads and commits use this context for the provider's lifetime.
+    pub fn session_catalog_builder(
+        catalog: Arc<dyn SessionCatalog>,
+        context: SessionContext,
+    ) -> IcebergCatalogProviderBuilder {
+        Self::catalog_builder(Arc::new(BoundCatalog::new(catalog, context)))
     }
 
     /// Starts an empty catalog of detached tables and historical snapshots.
