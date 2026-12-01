@@ -20,68 +20,26 @@ use std::sync::Arc;
 
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::error::Result;
-use futures::future::try_join_all;
-use iceberg::{Catalog, NamespaceIdent};
+use iceberg::Catalog;
 
+use super::builder::IcebergCatalogProviderBuilder;
 use super::schema::IcebergSchemaProvider;
-use crate::to_datafusion_error;
 
-/// Provides an interface to manage and access multiple schemas
-/// within an Iceberg [`Catalog`].
-///
-/// Acts as a centralized catalog provider that aggregates
-/// multiple [`SchemaProvider`], each associated with distinct namespaces.
+/// Exposes Iceberg namespaces as DataFusion schemas.
 #[derive(Debug)]
 pub struct IcebergCatalogProvider {
-    /// A `HashMap` where keys are namespace names
-    /// and values are dynamic references to objects implementing the
-    /// [`SchemaProvider`] trait.
-    schemas: HashMap<String, Arc<dyn SchemaProvider>>,
+    pub(super) schemas: HashMap<String, Arc<IcebergSchemaProvider>>,
 }
 
 impl IcebergCatalogProvider {
-    /// Asynchronously tries to construct a new [`IcebergCatalogProvider`]
-    /// using the given client to fetch and initialize schema providers for
-    /// each namespace in the Iceberg [`Catalog`].
-    ///
-    /// This method retrieves the list of namespace names
-    /// attempts to create a schema provider for each namespace, and
-    /// collects these providers into a `HashMap`.
+    /// Configures catalog-backed tables, detached tables, or historical snapshots.
+    pub fn builder() -> IcebergCatalogProviderBuilder {
+        IcebergCatalogProviderBuilder::default()
+    }
+
+    /// Discovers namespaces and table names in the given Iceberg catalog.
     pub async fn try_new(client: Arc<dyn Catalog>) -> Result<Self> {
-        // TODO:
-        // Schemas and providers should be cached and evicted based on time
-        // As of right now; schemas might become stale.
-        let schema_names: Vec<_> = client
-            .list_namespaces(None)
-            .await
-            .map_err(to_datafusion_error)?
-            .iter()
-            .flat_map(|ns| ns.as_ref().clone())
-            .collect();
-
-        let providers = try_join_all(
-            schema_names
-                .iter()
-                .map(|name| {
-                    IcebergSchemaProvider::try_new(
-                        client.clone(),
-                        NamespaceIdent::new(name.clone()),
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-        .await?;
-
-        let schemas: HashMap<String, Arc<dyn SchemaProvider>> = schema_names
-            .into_iter()
-            .zip(providers)
-            .map(|(name, provider)| {
-                let provider = Arc::new(provider) as Arc<dyn SchemaProvider>;
-                (name, provider)
-            })
-            .collect();
-
-        Ok(IcebergCatalogProvider { schemas })
+        Self::builder().with_iceberg_catalog(client).build().await
     }
 }
 
@@ -91,6 +49,8 @@ impl CatalogProvider for IcebergCatalogProvider {
     }
 
     fn schema(&self, name: &str) -> Option<Arc<dyn SchemaProvider>> {
-        self.schemas.get(name).cloned()
+        self.schemas
+            .get(name)
+            .map(|s| s.clone() as Arc<dyn SchemaProvider>)
     }
 }

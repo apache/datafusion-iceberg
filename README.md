@@ -78,6 +78,40 @@ it does not create one. For catalog-backed access and inserts, register an
 [catalog provider](crates/datafusion/tests/catalog_provider.rs) and
 [insert](crates/datafusion/tests/insert_into.rs) tests for examples.
 
+## Register an Iceberg catalog
+
+A REST client, an in-memory Iceberg catalog, or a caching catalog wrapper can all
+be passed to the same builder. This example exposes two live tables. It derives
+their namespaces locally and loads a table when a query references it.
+
+```rust
+let reporting = IcebergCatalogProvider::builder()
+    .with_iceberg_catalog(client)
+    .with_fixed_tables([
+        TableIdent::from_strs(["sales", "orders"])?,
+        TableIdent::from_strs(["sales", "customers"])?,
+    ])
+    .build()
+    .await?;
+
+ctx.register_catalog("reporting", Arc::new(reporting));
+ctx.sql("SELECT * FROM reporting.sales.orders").await?.show().await?;
+```
+
+| Builder option | Behavior |
+| --- | --- |
+| `with_iceberg_catalog(client)` | Discover namespaces and table names at registration. Queries load the current table through the supplied client. |
+| `with_namespaces([ns])` | Resolve tables directly in the supplied namespaces without listing the backend. Synchronous listings show names observed so far. |
+| `with_fixed_tables([ident])` | Restrict live lookups to the supplied identifiers. They support appends and have fixed membership. |
+| `with_static_table(table)` | Register a detached read-only table under its Iceberg identifier. |
+| `with_snapshot(table, id)` | Pin a detached table to the specified snapshot and its schema. |
+| `with_session_catalog(client, context)` | Bind one trusted Iceberg context to a shared session catalog for discovery, reads, and commits. Register the result in the corresponding request's DataFusion session. |
+
+A static registration takes precedence over a discovered table with the same
+identifier. Duplicate explicit live and static registrations produce a build
+error. Metadata suffixes such as `orders$snapshots` resolve through the same
+catalog. Cache configuration belongs to the supplied Iceberg client.
+
 The workspace uses a pinned `iceberg-rust` Git revision. Applications that
 also depend on Iceberg crates should use the same revision shown in
 [`Cargo.toml`](Cargo.toml) so Cargo uses one Iceberg crate source.

@@ -27,5 +27,6 @@ mod page_index;
 mod plan_nodes;
 mod projection_pushdown;
 mod schema_evolution;
+mod session_catalog;
 mod statistics;
 mod table_lookup;

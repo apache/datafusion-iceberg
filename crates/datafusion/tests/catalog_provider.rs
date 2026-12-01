@@ -22,6 +22,8 @@ use std::error::Error;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::catalog::CatalogProvider;
 use datafusion::execution::context::SessionContext;
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
@@ -154,6 +156,171 @@ async fn test_provider_list_schema_names() -> Result<(), Box<dyn Error>> {
         expected
             .iter()
             .all(|item| result.contains(&item.to_string()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn known_namespace_finds_external_creates_and_drops() -> Result<(), Box<dyn Error>>
+{
+    let fixtures = FixtureCatalog::try_new().await?;
+    let ident = TableIdent::from_strs(["sales", "orders"])?;
+    // Neither the namespace nor the table exists when the provider is built.
+    let warehouse = IcebergCatalogProvider::builder()
+        .with_iceberg_catalog(fixtures.catalog())
+        .with_namespaces([ident.namespace().clone()])
+        .build()
+        .await?;
+    let schema = warehouse.schema("sales").unwrap();
+    let ctx = SessionContext::new();
+    ctx.register_catalog("warehouse", Arc::new(warehouse));
+
+    fixtures.table(ident.clone(), foo_schema()).create().await?;
+    assert!(schema.table_names().is_empty());
+    ctx.sql("SELECT * FROM warehouse.sales.orders")
+        .await?
+        .collect()
+        .await?;
+    assert!(schema.table_exist("orders"));
+    assert!(schema.table_exist("orders$snapshots"));
+
+    fixtures.catalog().drop_table(&ident).await?;
+    assert!(schema.table("orders").await?.is_none());
+    assert!(schema.table_names().is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixed_identifiers_allow_appends_and_restrict_membership()
+-> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let orders = TableIdent::from_strs(["sales", "orders"])?;
+    let private = TableIdent::from_strs(["sales", "private"])?;
+    fixtures
+        .table(orders.clone(), foo_schema())
+        .create()
+        .await?;
+    fixtures.table(private, foo_schema()).create().await?;
+    let reporting = IcebergCatalogProvider::builder()
+        .with_iceberg_catalog(fixtures.catalog())
+        .with_fixed_tables([orders.clone()])
+        .build()
+        .await?;
+    let schema = reporting.schema("sales").unwrap();
+    assert!(schema.table("private").await?.is_none());
+    assert!(schema.table("private$history").await?.is_none());
+
+    let ctx = SessionContext::new();
+    ctx.register_catalog("reporting", Arc::new(reporting));
+    ctx.sql("INSERT INTO reporting.sales.orders VALUES (42, 'paid')")
+        .await?
+        .collect()
+        .await?;
+    let rows = ctx
+        .sql("SELECT foo2 FROM reporting.sales.orders")
+        .await?
+        .collect()
+        .await?;
+    insta::assert_snapshot!(pretty_format_batches(&rows)?.to_string(), @r"
+    +------+
+    | foo2 |
+    +------+
+    | paid |
+    +------+");
+    assert!(schema.table("orders$snapshots").await?.is_some());
+    let create = ctx
+        .sql("CREATE TABLE reporting.sales.new_table (id INT)")
+        .await
+        .unwrap_err();
+    assert!(
+        create
+            .to_string()
+            .contains("fixed Iceberg table registration"),
+        "{create}"
+    );
+    assert!(ctx.sql("DROP TABLE reporting.sales.orders").await.is_err());
+    assert!(fixtures.catalog().table_exists(&orders).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn saved_live_plans_follow_appends_while_static_tables_keep_their_snapshot()
+-> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let ident = TableIdent::from_strs(["sales", "orders"])?;
+    fixtures.table(ident.clone(), foo_schema()).create().await?;
+    let ctx = SessionContext::new();
+    let warehouse = IcebergCatalogProvider::builder()
+        .with_iceberg_catalog(fixtures.catalog())
+        .build()
+        .await?;
+    ctx.register_catalog("live", Arc::new(warehouse));
+
+    ctx.sql("INSERT INTO live.sales.orders VALUES (1, 'first')")
+        .await?
+        .collect()
+        .await?;
+    let saved = ctx
+        .sql("SELECT foo1 FROM live.sales.orders ORDER BY foo1")
+        .await?;
+    ctx.sql("CREATE VIEW orders_view AS SELECT * FROM live.sales.orders")
+        .await?;
+    let first = fixtures.catalog().load_table(&ident).await?;
+    let first_snapshot = first.metadata().current_snapshot_id().unwrap();
+    ctx.sql("INSERT INTO live.sales.orders VALUES (2, 'second')")
+        .await?
+        .collect()
+        .await?;
+    let second = fixtures.catalog().load_table(&ident).await?;
+    let exported = IcebergCatalogProvider::builder()
+        .with_static_table(second.clone())
+        .build()
+        .await?;
+    let historical = IcebergCatalogProvider::builder()
+        .with_snapshot(second, first_snapshot)
+        .build()
+        .await?;
+    ctx.register_catalog("exported", Arc::new(exported));
+    ctx.register_catalog("historical", Arc::new(historical));
+
+    ctx.sql("INSERT INTO live.sales.orders VALUES (3, 'third')")
+        .await?
+        .collect()
+        .await?;
+    let rows = saved.collect().await?;
+    insta::assert_snapshot!(pretty_format_batches(&rows)?.to_string(), @r"
+    +------+
+    | foo1 |
+    +------+
+    | 1    |
+    | 2    |
+    | 3    |
+    +------+");
+    let rows = ctx
+        .sql(
+            "SELECT (SELECT MAX(foo1) FROM orders_view) AS live_view,
+           (SELECT MAX(foo1) FROM exported.sales.orders) AS exported,
+           (SELECT MAX(foo1) FROM historical.sales.orders) AS historical",
+        )
+        .await?
+        .collect()
+        .await?;
+    insta::assert_snapshot!(pretty_format_batches(&rows)?.to_string(), @r"
+    +-----------+----------+------------+
+    | live_view | exported | historical |
+    +-----------+----------+------------+
+    | 3         | 2        | 1          |
+    +-----------+----------+------------+");
+    let err = ctx
+        .sql("INSERT INTO historical.sales.orders VALUES (4, 'fourth')")
+        .await?
+        .collect()
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Write operations are not supported"),
+        "{err}"
     );
     Ok(())
 }

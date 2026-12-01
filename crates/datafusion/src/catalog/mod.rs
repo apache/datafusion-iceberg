@@ -15,7 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod builder;
 mod provider;
 mod schema;
+mod session;
 
+pub use builder::IcebergCatalogProviderBuilder;
 pub use provider::IcebergCatalogProvider;
