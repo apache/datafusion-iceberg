@@ -32,14 +32,15 @@ use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{
-    BaselineMetrics, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory, MetricType,
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
+    MetricType,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayFormatType, Partitioning};
 use datafusion::prelude::SessionConfig;
 use futures::stream::poll_fn;
 use futures::{StreamExt, TryStreamExt};
-use iceberg::arrow::{ArrowReader, ArrowReaderBuilder, ArrowReaderOptions};
+use iceberg::arrow::{ArrowReader, ArrowReaderBuilder, ArrowReaderOptions, ScanMetrics};
 use iceberg::io::FileIO;
 
 /// Reads the tasks of a [`FileScanTaskProvider`] using a process-local reader.
@@ -223,6 +224,27 @@ fn validate_provider(provider: &dyn FileScanTaskProvider) -> Result<()> {
     Ok(())
 }
 
+/// Copies reader totals into an additive counter, including reads cancelled while pending.
+struct BytesScanned {
+    reader: ScanMetrics,
+    counter: Count,
+    reported: usize,
+}
+
+impl BytesScanned {
+    fn record(&mut self) {
+        let bytes = self.reader.bytes_read() as usize;
+        self.counter.add(bytes - self.reported);
+        self.reported = bytes;
+    }
+}
+
+impl Drop for BytesScanned {
+    fn drop(&mut self) {
+        self.record();
+    }
+}
+
 impl DataSource for IcebergDataSource {
     fn apply_expressions(
         &self,
@@ -245,28 +267,33 @@ impl DataSource for IcebergDataSource {
                 task_context: &context,
             },
         )?;
-        let files_opened = MetricBuilder::new(&self.metrics)
+        let file_scan_tasks = MetricBuilder::new(&self.metrics)
             .with_category(MetricCategory::Rows)
-            .counter("files_opened", partition);
+            .counter("file_scan_tasks", partition);
         let bytes_scanned = MetricBuilder::new(&self.metrics)
             .with_type(MetricType::Summary)
             .with_category(MetricCategory::Bytes)
-            .gauge("bytes_scanned", partition);
+            .counter("bytes_scanned", partition);
 
-        // Count files when the reader pulls their tasks, including read-ahead for LIMIT.
-        let tasks = tasks.inspect_ok(move |_| files_opened.add(1)).boxed();
+        // Counts pulled tasks, not storage opens: concurrent readers may buffer tasks
+        // that are never opened if the scan is cancelled.
+        let tasks = tasks.inspect_ok(move |_| file_scan_tasks.add(1)).boxed();
         let result = self
             .reader
             .clone()
             .read(tasks)
             .map_err(to_datafusion_error)?;
         // Reader bytes include data and delete files, but not manifest discovery.
-        let reader_metrics = result.metrics().clone();
+        let mut bytes_scanned = BytesScanned {
+            reader: result.metrics().clone(),
+            counter: bytes_scanned,
+            reported: 0,
+        };
         let mut batches = result.stream().map_err(to_datafusion_error);
         let stream = poll_fn(move |cx| {
             let poll = batches.poll_next_unpin(cx);
             if poll.is_ready() {
-                bytes_scanned.set(reader_metrics.bytes_read() as usize);
+                bytes_scanned.record();
             }
             poll
         });
