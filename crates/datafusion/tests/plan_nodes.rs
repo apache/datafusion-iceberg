@@ -196,7 +196,14 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     // returns the same rows.
     let table = client.load_table(&ident).await?;
     let snapshot_id = table.metadata().current_snapshot_id().unwrap();
-    let pinned = IcebergTableProvider::from_table(table, Some(snapshot_id))?;
+    let archive = IcebergCatalogProvider::static_builder()
+        .add_snapshot(table, snapshot_id)
+        .build()?;
+    ctx.register_catalog("archive", Arc::new(archive));
+    let registered = ctx
+        .table_provider("archive.test_plan_nodes.my_table")
+        .await?;
+    let pinned = registered.downcast_ref::<IcebergTableProvider>().unwrap();
     let IcebergTableSource::Static {
         table: pinned_table,
         snapshot_id: pinned_id,
@@ -205,7 +212,17 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
         panic!("expected a detached Iceberg table");
     };
     assert_eq!(*pinned_id, Some(snapshot_id));
-    ctx.register_table("pinned", Arc::new(pinned.clone()))?;
+    let write = ctx
+        .sql("INSERT INTO archive.test_plan_nodes.my_table VALUES (3, 'hopper')")
+        .await?;
+    assert!(
+        write
+            .collect()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Write operations are not supported")
+    );
     // A later write, so a scan reading the current snapshot rather than the
     // pinned one would return its row too.
     ctx.sql("INSERT INTO catalog.test_plan_nodes.my_table VALUES (3, 'hopper')")
@@ -220,7 +237,7 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
         .unwrap();
     assert_ne!(latest_snapshot_id, snapshot_id);
     let plan = ctx
-        .sql("SELECT foo2 FROM pinned WHERE foo1 = 1")
+        .sql("SELECT foo2 FROM archive.test_plan_nodes.my_table WHERE foo1 = 1")
         .await?
         .create_physical_plan()
         .await?;

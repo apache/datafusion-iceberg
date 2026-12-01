@@ -80,53 +80,19 @@ it does not create one. For catalog-backed access and inserts, register an
 
 ## Register an Iceberg catalog
 
-A REST client, an in-memory Iceberg catalog, or a caching catalog wrapper can all
-be passed to the same builder. This example exposes two live tables. It derives
-their namespaces locally and loads a table when a query references it.
+Pass a REST client, an in-memory catalog, or a caching wrapper to
+`IcebergCatalogProvider::from_catalog(client).build().await?`. To expose a fixed
+set of writable tables, supply their identifiers before building.
 
 ```rust
 let reporting = IcebergCatalogProvider::from_catalog(client)
-    .with_fixed_tables([
-        TableIdent::from_strs(["sales", "orders"])?,
-        TableIdent::from_strs(["sales", "customers"])?,
-    ])
-    .build()
-    .await?;
-
-ctx.register_catalog("reporting", Arc::new(reporting));
-ctx.sql("SELECT * FROM reporting.sales.orders").await?.show().await?;
-```
-
-For tables already loaded into memory, start with an empty static builder.
-Each call adds one table under its Iceberg identifier. Building the provider
-is synchronous.
-
-```rust
-let exported = IcebergCatalogProvider::static_builder()
+    .with_fixed_tables([TableIdent::from_strs(["sales", "orders"])?])
+    .build().await?;
+let archive = IcebergCatalogProvider::static_builder()
     .add_static_table(orders)
     .add_snapshot(shipments, snapshot_id)
     .build()?;
-ctx.register_catalog("exported", Arc::new(exported));
 ```
-
-| Live catalog configuration | Behavior |
-| --- | --- |
-| `from_catalog(client)` | Discover namespaces and table names at registration. Queries load the current table through the supplied client. |
-| `from_session_catalog(client, context)` | Bind one trusted Iceberg context to a shared session catalog for discovery, reads, and commits. Register the result in the corresponding request's DataFusion session. |
-| `with_namespaces([ns])` | Resolve tables directly in the supplied namespaces without listing the backend. Synchronous listings show names observed so far. |
-| `with_fixed_tables([ident])` | Restrict live lookups to the supplied identifiers. They support appends and have fixed membership. |
-
-Live builders also accept detached tables via `add_static_table` and `add_snapshot`.
-A static registration takes precedence over a discovered table with the same
-identifier. Duplicate explicit live and static registrations produce a build
-error. Metadata suffixes such as `orders$snapshots` resolve through the same
-catalog. Cache configuration belongs to the supplied Iceberg client.
-
-For direct table registration, use `IcebergTableProvider::from_catalog(client, ident)`
-for a live table or `IcebergTableProvider::from_table(table, snapshot_id)` for a
-detached table. Pass `None` for the current snapshot of the supplied metadata.
-Plan codecs can downcast either registration to `IcebergTableProvider` and inspect
-the catalog identifier or detached table and snapshot ID through `source()`.
 
 The workspace uses a pinned `iceberg-rust` Git revision. Applications that
 also depend on Iceberg crates should use the same revision shown in

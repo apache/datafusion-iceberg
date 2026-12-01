@@ -101,9 +101,9 @@ mod tests {
     #[tokio::test]
     async fn reads_the_history_table() -> Result<()> {
         let table = create_taxi_table().await?;
-        let catalog = IcebergCatalogProvider::from_catalog(table.catalog())
-            .build()
-            .await?;
+        let catalog = IcebergCatalogProvider::static_builder()
+            .add_static_table(table.table().clone())
+            .build()?;
 
         // Leaves out `made_current_at`, the commit time, which changes on every run.
         let (plan, results) = IcebergTestHarness::builder()

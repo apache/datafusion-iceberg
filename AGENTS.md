@@ -77,7 +77,7 @@ The playground config holds `[[catalogs]]` entries with `name`, `type` (`rest` o
 
 ### Catalog → schema → table
 
-`IcebergCatalogProvider::from_catalog(client)` starts a live builder (including for memory catalogs). `from_session_catalog(client, context)` binds a shared session catalog. `static_builder()` starts an empty collection of detached tables with a synchronous `build()`. Both builders support `add_static_table` and `add_snapshot`. Default discovery lists namespaces and table names at construction. Explicit namespaces and fixed identifiers skip those listings. Open namespaces resolve names at lookup and update their local name index. Fixed identifiers allow appends and restrict membership changes. Detached tables and historical snapshots are read-only.
+`IcebergCatalogProvider::from_catalog(client)` discovers namespaces and table names at construction. `with_fixed_tables` supplies the names locally and allows appends with fixed membership. `static_builder()` accepts detached tables and historical snapshots and builds a read-only catalog synchronously.
 
 - Names like `<table>$snapshots`, `$manifests`, and `$history` resolve to `IcebergMetadataTableProvider`.
 - SQL `CREATE TABLE` and `DROP TABLE` reach the *synchronous* `SchemaProvider::register_table` and `deregister_table` methods, which call the async catalog through `spawn_blocking` + `block_on`. `register_table` rejects input tables that contain rows, so CTAS isn't supported. It auto-assigns field IDs and uses format V2 unless the schema needs V3.
