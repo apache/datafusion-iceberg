@@ -197,8 +197,7 @@ mod tests {
         ctx.register_catalog(
             "catalog",
             Arc::new(
-                IcebergCatalogProvider::builder()
-                    .with_iceberg_catalog(fixtures.catalog())
+                IcebergCatalogProvider::from_catalog(fixtures.catalog())
                     .build()
                     .await?,
             ),

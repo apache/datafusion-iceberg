@@ -33,8 +33,7 @@ mod tests {
     async fn applies_metadata_table_projections() -> Result<()> {
         // Metadata tables resolve through the catalog, not the external table.
         let table = create_taxi_table().await?;
-        let catalog = IcebergCatalogProvider::builder()
-            .with_iceberg_catalog(table.catalog())
+        let catalog = IcebergCatalogProvider::from_catalog(table.catalog())
             .build()
             .await?;
         let harness = IcebergTestHarness::builder()
@@ -102,8 +101,7 @@ mod tests {
     #[tokio::test]
     async fn reads_the_history_table() -> Result<()> {
         let table = create_taxi_table().await?;
-        let catalog = IcebergCatalogProvider::builder()
-            .with_iceberg_catalog(table.catalog())
+        let catalog = IcebergCatalogProvider::from_catalog(table.catalog())
             .build()
             .await?;
 
@@ -149,8 +147,7 @@ mod tests {
         ctx.register_catalog(
             "catalog",
             Arc::new(
-                IcebergCatalogProvider::builder()
-                    .with_iceberg_catalog(fixtures.catalog())
+                IcebergCatalogProvider::from_catalog(fixtures.catalog())
                     .build()
                     .await?,
             ),

@@ -85,8 +85,7 @@ be passed to the same builder. This example exposes two live tables. It derives
 their namespaces locally and loads a table when a query references it.
 
 ```rust
-let reporting = IcebergCatalogProvider::builder()
-    .with_iceberg_catalog(client)
+let reporting = IcebergCatalogProvider::from_catalog(client)
     .with_fixed_tables([
         TableIdent::from_strs(["sales", "orders"])?,
         TableIdent::from_strs(["sales", "customers"])?,
@@ -98,15 +97,26 @@ ctx.register_catalog("reporting", Arc::new(reporting));
 ctx.sql("SELECT * FROM reporting.sales.orders").await?.show().await?;
 ```
 
-| Builder option | Behavior |
+For tables already loaded into memory, start with an empty static builder.
+Each call adds one table under its Iceberg identifier. Building the provider
+is synchronous.
+
+```rust
+let exported = IcebergCatalogProvider::static_builder()
+    .add_static_table(orders)
+    .add_snapshot(shipments, snapshot_id)
+    .build()?;
+ctx.register_catalog("exported", Arc::new(exported));
+```
+
+| Live catalog configuration | Behavior |
 | --- | --- |
-| `with_iceberg_catalog(client)` | Discover namespaces and table names at registration. Queries load the current table through the supplied client. |
+| `from_catalog(client)` | Discover namespaces and table names at registration. Queries load the current table through the supplied client. |
+| `from_session_catalog(client, context)` | Bind one trusted Iceberg context to a shared session catalog for discovery, reads, and commits. Register the result in the corresponding request's DataFusion session. |
 | `with_namespaces([ns])` | Resolve tables directly in the supplied namespaces without listing the backend. Synchronous listings show names observed so far. |
 | `with_fixed_tables([ident])` | Restrict live lookups to the supplied identifiers. They support appends and have fixed membership. |
-| `with_static_table(table)` | Register a detached read-only table under its Iceberg identifier. |
-| `with_snapshot(table, id)` | Pin a detached table to the specified snapshot and its schema. |
-| `with_session_catalog(client, context)` | Bind one trusted Iceberg context to a shared session catalog for discovery, reads, and commits. Register the result in the corresponding request's DataFusion session. |
 
+Live builders also accept detached tables via `add_static_table` and `add_snapshot`.
 A static registration takes precedence over a discovered table with the same
 identifier. Duplicate explicit live and static registrations produce a build
 error. Metadata suffixes such as `orders$snapshots` resolve through the same

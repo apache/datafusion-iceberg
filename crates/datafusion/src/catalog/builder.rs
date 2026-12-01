@@ -22,14 +22,13 @@ use datafusion::common::config_err;
 use datafusion::error::Result;
 use futures::future::try_join_all;
 use iceberg::table::Table;
-use iceberg::{Catalog, NamespaceIdent, SessionCatalog, SessionContext, TableIdent};
+use iceberg::{Catalog, NamespaceIdent, TableIdent};
 
 use super::provider::IcebergCatalogProvider;
 use super::schema::IcebergSchemaProvider;
-use super::session::BoundCatalog;
 use crate::to_datafusion_error;
 
-/// Builds a DataFusion catalog over live or detached Iceberg tables.
+/// Builds a DataFusion catalog over a live Iceberg catalog and optional detached tables.
 ///
 /// ```no_run
 /// # use std::sync::Arc;
@@ -37,37 +36,27 @@ use crate::to_datafusion_error;
 /// # use iceberg_datafusion::IcebergCatalogProvider;
 /// # async fn example(client: Arc<dyn Catalog>) -> Result<(), Box<dyn std::error::Error>> {
 /// let orders = TableIdent::from_strs(["sales", "orders"])?;
-/// let catalog = IcebergCatalogProvider::builder()
-///     .with_iceberg_catalog(client)
+/// let catalog = IcebergCatalogProvider::from_catalog(client)
 ///     .with_fixed_tables([orders])
 ///     .build().await?;
 /// # Ok(()) }
 /// ```
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IcebergCatalogProviderBuilder {
-    catalog: Option<Arc<dyn Catalog>>,
+    catalog: Arc<dyn Catalog>,
     namespaces: Option<HashSet<NamespaceIdent>>,
     fixed_tables: Option<Vec<TableIdent>>,
-    static_tables: Vec<(Table, Option<i64>)>,
+    static_tables: IcebergStaticCatalogBuilder,
 }
 
 impl IcebergCatalogProviderBuilder {
-    /// Uses a live Iceberg catalog, including a REST client, caching wrapper, or
-    /// in-memory catalog. Discovery lists namespaces and table names at build time
-    /// unless explicit namespaces or fixed identifiers are supplied.
-    pub fn with_iceberg_catalog(mut self, catalog: Arc<dyn Catalog>) -> Self {
-        self.catalog = Some(catalog);
-        self
-    }
-
-    /// Uses a shared session-aware client with one trusted context for all
-    /// catalog operations, including transaction refreshes and retries.
-    pub fn with_session_catalog(
-        self,
-        catalog: Arc<dyn SessionCatalog>,
-        context: SessionContext,
-    ) -> Self {
-        self.with_iceberg_catalog(Arc::new(BoundCatalog::new(catalog, context)))
+    pub(super) fn new(catalog: Arc<dyn Catalog>) -> Self {
+        Self {
+            catalog,
+            namespaces: None,
+            fixed_tables: None,
+            static_tables: IcebergStaticCatalogBuilder::default(),
+        }
     }
 
     /// Exposes these Iceberg namespaces without listing the backend. A table
@@ -91,17 +80,16 @@ impl IcebergCatalogProviderBuilder {
         self
     }
 
-    /// Registers a read-only table under its Iceberg identifier. Its metadata
-    /// stays fixed. Explicit static entries take precedence over discovery.
-    pub fn with_static_table(mut self, table: Table) -> Self {
-        self.static_tables.push((table, None));
+    /// Adds a detached, read-only table. It takes precedence over a discovered
+    /// table with the same identifier.
+    pub fn add_static_table(mut self, table: Table) -> Self {
+        self.static_tables = self.static_tables.add_static_table(table);
         self
     }
 
-    /// Registers a read-only table using the schema and data of this snapshot.
-    /// Metadata tables describe the supplied table metadata.
-    pub fn with_snapshot(mut self, table: Table, snapshot_id: i64) -> Self {
-        self.static_tables.push((table, Some(snapshot_id)));
+    /// Adds a detached table pinned to the schema and data of this snapshot.
+    pub fn add_snapshot(mut self, table: Table, snapshot_id: i64) -> Self {
+        self.static_tables = self.static_tables.add_snapshot(table, snapshot_id);
         self
     }
 
@@ -114,8 +102,9 @@ impl IcebergCatalogProviderBuilder {
                 .as_ref()
                 .map(|tables| tables.iter().map(|id| id.namespace().clone()).collect())
         });
-        match (self.catalog, namespaces) {
-            (Some(catalog), Some(namespaces)) => {
+        let catalog = self.catalog;
+        match namespaces {
+            Some(namespaces) => {
                 for ns in namespaces {
                     let schema = IcebergSchemaProvider::live(
                         ns.clone(),
@@ -133,7 +122,7 @@ impl IcebergCatalogProviderBuilder {
                     schema.add_fixed_table(id.name);
                 }
             }
-            (Some(catalog), None) => {
+            None => {
                 let namespaces = catalog
                     .list_namespaces(None)
                     .await
@@ -148,15 +137,53 @@ impl IcebergCatalogProviderBuilder {
                     schemas.insert(schema.namespace().clone(), schema);
                 }
             }
-            (None, Some(_)) => {
-                return config_err!(
-                    "Configuring live namespaces or table identifiers requires an Iceberg catalog"
-                );
-            }
-            (None, None) => {}
         }
+        self.static_tables.build_with_schemas(schemas)
+    }
+}
 
-        for (table, snapshot) in self.static_tables {
+/// Builds a DataFusion catalog from detached Iceberg tables. Start with
+/// [`IcebergCatalogProvider::static_builder`] and add entries by their Iceberg identifiers.
+///
+/// ```no_run
+/// # use iceberg::table::Table;
+/// # use iceberg_datafusion::IcebergCatalogProvider;
+/// # fn example(orders: Table, shipments: Table, snapshot_id: i64) -> datafusion::error::Result<()> {
+/// let catalog = IcebergCatalogProvider::static_builder()
+///     .add_static_table(orders)
+///     .add_snapshot(shipments, snapshot_id)
+///     .build()?;
+/// # Ok(()) }
+/// ```
+#[derive(Debug, Default)]
+pub struct IcebergStaticCatalogBuilder {
+    tables: Vec<(Table, Option<i64>)>,
+}
+
+impl IcebergStaticCatalogBuilder {
+    /// Adds a read-only table under its Iceberg identifier.
+    pub fn add_static_table(mut self, table: Table) -> Self {
+        self.tables.push((table, None));
+        self
+    }
+
+    /// Adds a read-only table using the schema and data of this snapshot.
+    /// Metadata tables describe the supplied table metadata.
+    pub fn add_snapshot(mut self, table: Table, snapshot_id: i64) -> Self {
+        self.tables.push((table, Some(snapshot_id)));
+        self
+    }
+
+    /// Constructs the catalog from the supplied metadata without performing I/O.
+    pub fn build(self) -> Result<IcebergCatalogProvider> {
+        self.build_with_schemas(HashMap::new())
+    }
+
+    fn build_with_schemas(
+        self,
+        mut schemas: HashMap<NamespaceIdent, IcebergSchemaProvider>,
+    ) -> Result<IcebergCatalogProvider> {
+        for (table, snapshot) in self.tables {
             let ns = table.identifier().namespace().clone();
             let schema = schemas
                 .entry(ns.clone())

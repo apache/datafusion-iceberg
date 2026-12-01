@@ -57,8 +57,7 @@ async fn test_provider_plan_stream_schema() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::builder()
-                .with_iceberg_catalog(fixtures.catalog())
+            IcebergCatalogProvider::from_catalog(fixtures.catalog())
                 .build()
                 .await?,
         ),
@@ -119,8 +118,7 @@ async fn test_provider_list_table_names() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::builder()
-                .with_iceberg_catalog(fixtures.catalog())
+            IcebergCatalogProvider::from_catalog(fixtures.catalog())
                 .build()
                 .await?,
         ),
@@ -157,8 +155,7 @@ async fn test_provider_list_schema_names() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::builder()
-                .with_iceberg_catalog(fixtures.catalog())
+            IcebergCatalogProvider::from_catalog(fixtures.catalog())
                 .build()
                 .await?,
         ),
@@ -183,8 +180,7 @@ async fn known_namespace_finds_external_creates_and_drops() -> Result<(), Box<dy
     let fixtures = FixtureCatalog::try_new().await?;
     let ident = TableIdent::from_strs(["sales", "orders"])?;
     // Neither the namespace nor the table exists when the provider is built.
-    let warehouse = IcebergCatalogProvider::builder()
-        .with_iceberg_catalog(fixtures.catalog())
+    let warehouse = IcebergCatalogProvider::from_catalog(fixtures.catalog())
         .with_namespaces([ident.namespace().clone()])
         .build()
         .await?;
@@ -218,8 +214,7 @@ async fn fixed_identifiers_allow_appends_and_restrict_membership()
         .create()
         .await?;
     fixtures.table(private, foo_schema()).create().await?;
-    let reporting = IcebergCatalogProvider::builder()
-        .with_iceberg_catalog(fixtures.catalog())
+    let reporting = IcebergCatalogProvider::from_catalog(fixtures.catalog())
         .with_fixed_tables([orders.clone()])
         .build()
         .await?;
@@ -261,14 +256,35 @@ async fn fixed_identifiers_allow_appends_and_restrict_membership()
 }
 
 #[tokio::test]
+async fn static_builder_accumulates_tables_by_identifier() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let orders = fixtures
+        .table(TableIdent::from_strs(["sales", "orders"])?, foo_schema())
+        .create()
+        .await?;
+    let shipments = fixtures
+        .table(TableIdent::from_strs(["sales", "shipments"])?, foo_schema())
+        .create()
+        .await?;
+    let catalog = IcebergCatalogProvider::static_builder()
+        .add_static_table(orders.table().clone())
+        .add_static_table(shipments.table().clone())
+        .build()?;
+
+    let schema = catalog.schema("sales").unwrap();
+    assert!(schema.table("orders").await?.is_some());
+    assert!(schema.table("shipments").await?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn saved_live_plans_follow_appends_while_static_tables_keep_their_snapshot()
 -> Result<(), Box<dyn Error>> {
     let fixtures = FixtureCatalog::try_new().await?;
     let ident = TableIdent::from_strs(["sales", "orders"])?;
     fixtures.table(ident.clone(), foo_schema()).create().await?;
     let ctx = SessionContext::new();
-    let warehouse = IcebergCatalogProvider::builder()
-        .with_iceberg_catalog(fixtures.catalog())
+    let warehouse = IcebergCatalogProvider::from_catalog(fixtures.catalog())
         .build()
         .await?;
     ctx.register_catalog("live", Arc::new(warehouse));
@@ -289,14 +305,14 @@ async fn saved_live_plans_follow_appends_while_static_tables_keep_their_snapshot
         .collect()
         .await?;
     let second = fixtures.catalog().load_table(&ident).await?;
-    let exported = IcebergCatalogProvider::builder()
-        .with_static_table(second.clone())
+    // A detached entry on a live catalog takes precedence over discovery.
+    let exported = IcebergCatalogProvider::from_catalog(fixtures.catalog())
+        .add_static_table(second.clone())
         .build()
         .await?;
-    let historical = IcebergCatalogProvider::builder()
-        .with_snapshot(second, first_snapshot)
-        .build()
-        .await?;
+    let historical = IcebergCatalogProvider::static_builder()
+        .add_snapshot(second, first_snapshot)
+        .build()?;
     ctx.register_catalog("exported", Arc::new(exported));
     ctx.register_catalog("historical", Arc::new(historical));
 
