@@ -22,8 +22,10 @@
 
 mod catalog_table_provider;
 mod factory;
+mod provider;
 mod static_table_provider;
 
 pub use catalog_table_provider::IcebergCatalogTableProvider;
 pub use factory::IcebergTableProviderFactory;
+pub use provider::IcebergTableProvider;
 pub use static_table_provider::IcebergStaticTableProvider;

@@ -18,21 +18,16 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::catalog::Session;
-use datafusion::common::utils::project_schema;
 use datafusion::common::{exec_datafusion_err, not_impl_err};
-use datafusion::datasource::source::DataSourceExec;
-use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
 
+use super::provider::{IcebergTableProvider, TableSource};
 use crate::error::to_datafusion_error;
-use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
 
 /// Static table provider for read-only snapshot access.
 ///
@@ -42,14 +37,15 @@ use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
 ///
 /// For catalog-backed tables with write support and automatic refresh, use
 /// [`IcebergCatalogTableProvider`](super::IcebergCatalogTableProvider) instead.
+pub type IcebergStaticTableProvider = IcebergTableProvider<StaticTableSource>;
+
+/// Stores a detached table and its optional historical snapshot.
 #[derive(Debug, Clone)]
-pub struct IcebergStaticTableProvider {
+pub struct StaticTableSource {
     /// The static table instance (never refreshed)
     table: Table,
     /// Optional snapshot ID for this static view
     snapshot_id: Option<i64>,
-    /// A reference-counted arrow `Schema`
-    schema: ArrowSchemaRef,
 }
 
 impl IcebergStaticTableProvider {
@@ -61,9 +57,11 @@ impl IcebergStaticTableProvider {
             schema_to_arrow_schema(table.metadata().current_schema())
                 .map_err(to_datafusion_error)?,
         );
-        Ok(IcebergStaticTableProvider {
-            table,
-            snapshot_id: None,
+        Ok(Self {
+            source: StaticTableSource {
+                table,
+                snapshot_id: None,
+            },
             schema,
         })
     }
@@ -87,71 +85,35 @@ impl IcebergStaticTableProvider {
             .map_err(to_datafusion_error)?;
         let schema =
             Arc::new(schema_to_arrow_schema(&table_schema).map_err(to_datafusion_error)?);
-        Ok(IcebergStaticTableProvider {
-            table,
-            snapshot_id: Some(snapshot_id),
+        Ok(Self {
+            source: StaticTableSource {
+                table,
+                snapshot_id: Some(snapshot_id),
+            },
             schema,
         })
     }
 
     /// The table as loaded when this provider was built.
     pub fn table(&self) -> &Table {
-        &self.table
+        &self.source.table
     }
 
     /// The snapshot this provider reads, or `None` for the current snapshot of
     /// [`Self::table`].
     pub fn snapshot_id(&self) -> Option<i64> {
-        self.snapshot_id
+        self.source.snapshot_id
     }
 }
 
 #[async_trait]
-impl TableProvider for IcebergStaticTableProvider {
-    fn schema(&self) -> ArrowSchemaRef {
-        self.schema.clone()
+impl TableSource for StaticTableSource {
+    async fn load(&self) -> Result<Table> {
+        Ok(self.table.clone())
     }
 
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn Session,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Use cached table (no refresh).
-        let schema = project_schema(&self.schema, projection)?;
-        let tasks = FileScanTaskProviderBuilder::new(
-            state.task_ctx(),
-            self.table.clone(),
-            Arc::clone(&schema),
-        )
-        .with_snapshot_id(self.snapshot_id)
-        .with_filters(filters)
-        .build()
-        .await?;
-        let source = IcebergDataSource::builder(
-            state.config(),
-            schema,
-            self.table.file_io().clone(),
-            self.table.reader_builder(),
-            tasks,
-        )
-        .with_fetch(limit)
-        .build()?;
-        Ok(DataSourceExec::from_data_source(source))
-    }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&Expr],
-    ) -> Result<Vec<TableProviderFilterPushDown>> {
-        // Push down all filters, as a single source of truth, the scanner will drop the filters which couldn't be push down
-        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+    fn snapshot_id(&self) -> Option<i64> {
+        self.snapshot_id
     }
 
     async fn insert_into(
@@ -172,6 +134,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::common::Column;
+    use datafusion::datasource::TableProvider;
     use datafusion::prelude::SessionContext;
     use iceberg::TableIdent;
     use iceberg::io::FileIO;
@@ -179,6 +142,7 @@ mod tests {
 
     use super::*;
     use crate::read::IcebergDataSource;
+    use datafusion::datasource::source::DataSourceExec;
 
     #[tokio::test]
     async fn test_static_provider_from_table() {
@@ -269,8 +233,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_limit_pushdown_static_provider() {
-        use datafusion::datasource::TableProvider;
-
         let table = get_test_table_from_metadata_file().await;
         let table_provider =
             IcebergStaticTableProvider::try_new_from_table(table.clone()).unwrap();
@@ -302,8 +264,6 @@ mod tests {
 
     #[tokio::test]
     async fn test_no_limit_pushdown() {
-        use datafusion::datasource::TableProvider;
-
         let table = get_test_table_from_metadata_file().await;
         let table_provider =
             IcebergStaticTableProvider::try_new_from_table(table.clone()).unwrap();

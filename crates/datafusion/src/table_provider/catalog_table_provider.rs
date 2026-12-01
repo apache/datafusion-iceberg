@@ -19,23 +19,19 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::catalog::Session;
-use datafusion::common::utils::project_schema;
 use datafusion::common::{config_datafusion_err, not_impl_err};
-use datafusion::datasource::source::DataSourceExec;
-use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::logical_expr::{Expr, TableProviderFilterPushDown};
 use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::TableProperties;
+use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableIdent};
 
+use super::provider::{IcebergTableProvider, TableSource};
 use crate::error::to_datafusion_error;
-use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
 use crate::write::commit::IcebergCommitExec;
 use crate::write::exec::IcebergWriteExec;
 use crate::write::project::project_with_partition;
@@ -50,14 +46,15 @@ use crate::write::sort::sort_by_partition;
 ///
 /// For read-only access to a specific snapshot without catalog overhead, use
 /// [`IcebergStaticTableProvider`](super::IcebergStaticTableProvider) instead.
+pub type IcebergCatalogTableProvider = IcebergTableProvider<CatalogTableSource>;
+
+/// Reloads a table through its Iceberg catalog.
 #[derive(Debug, Clone)]
-pub struct IcebergCatalogTableProvider {
+pub struct CatalogTableSource {
     /// The catalog that manages this table
     catalog: Arc<dyn Catalog>,
     /// The table identifier (namespace + name)
     table_ident: TableIdent,
-    /// A reference-counted arrow `Schema` (cached at construction)
-    schema: ArrowSchemaRef,
 }
 
 impl IcebergCatalogTableProvider {
@@ -77,81 +74,46 @@ impl IcebergCatalogTableProvider {
             .load_table(&table_ident)
             .await
             .map_err(to_datafusion_error)?;
+        Self::from_loaded(catalog, table_ident, &table)
+    }
+
+    pub(crate) fn from_loaded(
+        catalog: Arc<dyn Catalog>,
+        table_ident: TableIdent,
+        table: &Table,
+    ) -> Result<Self> {
         let schema = Arc::new(
             schema_to_arrow_schema(table.metadata().current_schema())
                 .map_err(to_datafusion_error)?,
         );
 
-        Ok(IcebergCatalogTableProvider {
-            catalog,
-            table_ident,
+        Ok(Self {
+            source: CatalogTableSource {
+                catalog,
+                table_ident,
+            },
             schema,
         })
     }
 
     /// The catalog this provider loads its table from and commits through.
     pub fn catalog(&self) -> &Arc<dyn Catalog> {
-        &self.catalog
+        &self.source.catalog
     }
 
     /// The identifier of the table this provider reads and writes.
     pub fn table_ident(&self) -> &TableIdent {
-        &self.table_ident
+        &self.source.table_ident
     }
 }
 
 #[async_trait]
-impl TableProvider for IcebergCatalogTableProvider {
-    fn schema(&self) -> ArrowSchemaRef {
-        self.schema.clone()
-    }
-
-    fn table_type(&self) -> TableType {
-        TableType::Base
-    }
-
-    async fn scan(
-        &self,
-        state: &dyn Session,
-        projection: Option<&[usize]>,
-        filters: &[Expr],
-        limit: Option<usize>,
-    ) -> Result<Arc<dyn ExecutionPlan>> {
-        // Load fresh table metadata from catalog
-        let table = self
-            .catalog
+impl TableSource for CatalogTableSource {
+    async fn load(&self) -> Result<Table> {
+        self.catalog
             .load_table(&self.table_ident)
             .await
-            .map_err(to_datafusion_error)?;
-
-        // Create scan with fresh metadata (always use current snapshot).
-        let schema = project_schema(&self.schema, projection)?;
-        let tasks = FileScanTaskProviderBuilder::new(
-            state.task_ctx(),
-            table.clone(),
-            Arc::clone(&schema),
-        )
-        .with_filters(filters)
-        .build()
-        .await?;
-        let source = IcebergDataSource::builder(
-            state.config(),
-            schema,
-            table.file_io().clone(),
-            table.reader_builder(),
-            tasks,
-        )
-        .with_fetch(limit)
-        .build()?;
-        Ok(DataSourceExec::from_data_source(source))
-    }
-
-    fn supports_filters_pushdown(
-        &self,
-        filters: &[&Expr],
-    ) -> Result<Vec<TableProviderFilterPushDown>> {
-        // Push down all filters, as a single source of truth, the scanner will drop the filters which couldn't be push down
-        Ok(vec![TableProviderFilterPushDown::Inexact; filters.len()])
+            .map_err(to_datafusion_error)
     }
 
     async fn insert_into(
@@ -168,11 +130,7 @@ impl TableProvider for IcebergCatalogTableProvider {
         }
 
         // Load fresh table metadata from catalog
-        let table = self
-            .catalog
-            .load_table(&self.table_ident)
-            .await
-            .map_err(to_datafusion_error)?;
+        let table = self.load().await?;
 
         let partition_spec = table.metadata().default_partition_spec();
 
@@ -243,6 +201,7 @@ mod tests {
 
     use super::*;
     use crate::read::IcebergDataSource;
+    use datafusion::datasource::source::DataSourceExec;
 
     #[tokio::test]
     async fn test_catalog_backed_provider_creation() {
