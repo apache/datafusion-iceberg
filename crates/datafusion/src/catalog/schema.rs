@@ -36,7 +36,7 @@ use iceberg::table::Table;
 use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
 
 use crate::metadata::IcebergMetadataTableProvider;
-use crate::table_provider::{IcebergCatalogTableProvider, IcebergStaticTableProvider};
+use crate::table_provider::IcebergTableProvider;
 use crate::to_datafusion_error;
 
 /// Represents a [`SchemaProvider`] for the Iceberg [`Catalog`], managing
@@ -51,7 +51,7 @@ pub(crate) struct IcebergSchemaProvider {
     // Configured identifiers and, in discovery mode, names observed in the catalog.
     tables: Arc<DashSet<String>>,
     fixed: bool,
-    static_tables: HashMap<String, Arc<IcebergStaticTableProvider>>,
+    static_tables: HashMap<String, Arc<IcebergTableProvider>>,
 }
 
 impl IcebergSchemaProvider {
@@ -102,15 +102,17 @@ impl IcebergSchemaProvider {
 
     pub(super) fn add_static_table(
         &mut self,
-        provider: IcebergStaticTableProvider,
+        table: Table,
+        snapshot_id: Option<i64>,
     ) -> Result<()> {
-        let ident = provider.table().identifier();
+        let ident = table.identifier();
         let name = ident.name().to_owned();
         if self.static_tables.contains_key(&name)
             || (self.fixed && self.tables.contains(&name))
         {
             return config_err!("Duplicate table registration for {ident}");
         }
+        let provider = IcebergTableProvider::from_table(table, snapshot_id)?;
         self.tables.insert(name.clone());
         self.static_tables.insert(name, Arc::new(provider));
         Ok(())
@@ -172,10 +174,10 @@ impl SchemaProvider for IcebergSchemaProvider {
         };
         if let Some(provider) = self.static_tables.get(table_name) {
             return Ok(Some(match metadata_table_type {
-                Some(kind) => Arc::new(IcebergMetadataTableProvider::try_new(
-                    provider.table().clone(),
-                    kind,
-                )?),
+                Some(kind) => {
+                    let (table, _) = provider.resolve().await?;
+                    Arc::new(IcebergMetadataTableProvider::try_new(table, kind)?)
+                }
                 None => provider.clone(),
             }));
         }
@@ -197,7 +199,7 @@ impl SchemaProvider for IcebergSchemaProvider {
             self.tables.insert(table_name.to_owned());
         }
         let provider: Arc<dyn TableProvider> = match metadata_table_type {
-            None => Arc::new(IcebergCatalogTableProvider::from_loaded(
+            None => Arc::new(IcebergTableProvider::from_loaded(
                 catalog.clone(),
                 ident,
                 &table,
@@ -276,13 +278,13 @@ impl SchemaProvider for IcebergSchemaProvider {
                     tables.remove(&table_name);
                     return Ok(None);
                 };
-                let removed = IcebergCatalogTableProvider::from_loaded(
+                let removed = IcebergTableProvider::from_loaded(
                     catalog.clone(),
-                    ident,
+                    ident.clone(),
                     &table,
                 )?;
                 catalog
-                    .drop_table(removed.table_ident())
+                    .drop_table(&ident)
                     .await
                     .map_err(to_datafusion_error)?;
                 tables.remove(&table_name);

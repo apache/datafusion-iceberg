@@ -33,7 +33,10 @@ mod tests {
     async fn applies_metadata_table_projections() -> Result<()> {
         // Metadata tables resolve through the catalog, not the external table.
         let table = create_taxi_table().await?;
-        let catalog = IcebergCatalogProvider::try_new(table.catalog()).await?;
+        let catalog = IcebergCatalogProvider::builder()
+            .with_iceberg_catalog(table.catalog())
+            .build()
+            .await?;
         let harness = IcebergTestHarness::builder()
             .with_iceberg_table_factory(IcebergTableProviderFactory::new())
             .with_catalog("iceberg", Arc::new(catalog))
@@ -99,7 +102,10 @@ mod tests {
     #[tokio::test]
     async fn reads_the_history_table() -> Result<()> {
         let table = create_taxi_table().await?;
-        let catalog = IcebergCatalogProvider::try_new(table.catalog()).await?;
+        let catalog = IcebergCatalogProvider::builder()
+            .with_iceberg_catalog(table.catalog())
+            .build()
+            .await?;
 
         // Leaves out `made_current_at`, the commit time, which changes on every run.
         let (plan, results) = IcebergTestHarness::builder()
@@ -142,7 +148,12 @@ mod tests {
         let ctx = SessionContext::new();
         ctx.register_catalog(
             "catalog",
-            Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+            Arc::new(
+                IcebergCatalogProvider::builder()
+                    .with_iceberg_catalog(fixtures.catalog())
+                    .build()
+                    .await?,
+            ),
         );
         let snapshots = ctx
             .sql("select * from catalog.ns.t1$snapshots")

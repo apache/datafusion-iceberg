@@ -45,7 +45,7 @@ use iceberg_datafusion::read::{
 };
 use iceberg_datafusion::write::{IcebergCommitExec, IcebergWriteExec};
 use iceberg_datafusion::{
-    IcebergCatalogProvider, IcebergCatalogTableProvider, IcebergStaticTableProvider,
+    IcebergCatalogProvider, IcebergTableProvider, IcebergTableSource,
 };
 use iceberg_datafusion_test_tools::FixtureCatalog;
 
@@ -134,23 +134,30 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::builder()
+                .with_iceberg_catalog(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
     let provider = ctx
         .table_provider("catalog.test_plan_nodes.my_table")
         .await?;
     let provider = provider
-        .downcast_ref::<IcebergCatalogTableProvider>()
-        .expect("a catalog-backed provider");
-    assert_eq!(provider.table_ident(), &ident);
-    assert!(Arc::ptr_eq(provider.catalog(), &client));
-    let rebuilt = IcebergCatalogTableProvider::try_new(
-        provider.catalog().clone(),
-        provider.table_ident().namespace().clone(),
-        provider.table_ident().name(),
-    )
-    .await?;
-    assert_eq!(rebuilt.table_ident(), &ident);
+        .downcast_ref::<IcebergTableProvider>()
+        .expect("an Iceberg base table");
+    let IcebergTableSource::Catalog {
+        catalog,
+        ident: loaded_ident,
+    } = provider.source()
+    else {
+        panic!("expected a live Iceberg table");
+    };
+    assert_eq!(loaded_ident, &ident);
+    assert!(Arc::ptr_eq(catalog, &client));
+    let rebuilt =
+        IcebergTableProvider::from_catalog(catalog.clone(), loaded_ident.clone()).await?;
     assert_eq!(rebuilt.schema(), provider.schema());
 
     // Write path: a commit above a write, both holding the table, and the
@@ -190,9 +197,15 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     // returns the same rows.
     let table = client.load_table(&ident).await?;
     let snapshot_id = table.metadata().current_snapshot_id().unwrap();
-    let pinned =
-        IcebergStaticTableProvider::try_new_from_table_snapshot(table, snapshot_id)?;
-    assert_eq!(pinned.snapshot_id(), Some(snapshot_id));
+    let pinned = IcebergTableProvider::from_table(table, Some(snapshot_id))?;
+    let IcebergTableSource::Static {
+        table: pinned_table,
+        snapshot_id: pinned_id,
+    } = pinned.source()
+    else {
+        panic!("expected a detached Iceberg table");
+    };
+    assert_eq!(*pinned_id, Some(snapshot_id));
     ctx.register_table("pinned", Arc::new(pinned.clone()))?;
     // A later write, so a scan reading the current snapshot rather than the
     // pinned one would return its row too.
@@ -262,7 +275,7 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     let foo2_only = Arc::new(pinned.schema().project(&[1])?);
     let files = FileScanTaskProviderBuilder::new(
         ctx.task_ctx(),
-        pinned.table().clone(),
+        pinned_table.clone(),
         Arc::clone(&foo2_only),
     )
     .with_snapshot_id(Some(snapshot_id))
@@ -271,8 +284,8 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     let partial = IcebergDataSource::builder(
         &ctx.copied_config(),
         foo2_only,
-        pinned.table().file_io().clone(),
-        pinned.table().reader_builder(),
+        pinned_table.file_io().clone(),
+        pinned_table.reader_builder(),
         files,
     )
     .build()?;

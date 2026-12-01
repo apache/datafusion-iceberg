@@ -196,7 +196,12 @@ mod tests {
         let ctx = SessionContext::new();
         ctx.register_catalog(
             "catalog",
-            Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+            Arc::new(
+                IcebergCatalogProvider::builder()
+                    .with_iceberg_catalog(fixtures.catalog())
+                    .build()
+                    .await?,
+            ),
         );
         let table_df = ctx.table("catalog.ns.t1").await.unwrap();
 

@@ -112,6 +112,12 @@ identifier. Duplicate explicit live and static registrations produce a build
 error. Metadata suffixes such as `orders$snapshots` resolve through the same
 catalog. Cache configuration belongs to the supplied Iceberg client.
 
+For direct table registration, use `IcebergTableProvider::from_catalog(client, ident)`
+for a live table or `IcebergTableProvider::from_table(table, snapshot_id)` for a
+detached table. Pass `None` for the current snapshot of the supplied metadata.
+Plan codecs can downcast either registration to `IcebergTableProvider` and inspect
+the catalog identifier or detached table and snapshot ID through `source()`.
+
 The workspace uses a pinned `iceberg-rust` Git revision. Applications that
 also depend on Iceberg crates should use the same revision shown in
 [`Cargo.toml`](Cargo.toml) so Cargo uses one Iceberg crate source.

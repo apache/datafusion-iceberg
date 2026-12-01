@@ -27,7 +27,7 @@ use iceberg::{Catalog, NamespaceIdent, SessionCatalog, SessionContext, TableIden
 use super::provider::IcebergCatalogProvider;
 use super::schema::IcebergSchemaProvider;
 use super::session::BoundCatalog;
-use crate::{IcebergStaticTableProvider, to_datafusion_error};
+use crate::to_datafusion_error;
 
 /// Builds a DataFusion catalog over live or detached Iceberg tables.
 ///
@@ -161,13 +161,7 @@ impl IcebergCatalogProviderBuilder {
             let schema = schemas
                 .entry(ns.clone())
                 .or_insert_with(|| IcebergSchemaProvider::detached(ns));
-            let provider = match snapshot {
-                Some(id) => {
-                    IcebergStaticTableProvider::try_new_from_table_snapshot(table, id)?
-                }
-                None => IcebergStaticTableProvider::try_new_from_table(table)?,
-            };
-            schema.add_static_table(provider)?;
+            schema.add_static_table(table, snapshot)?;
         }
 
         let mut by_name = HashMap::with_capacity(schemas.len());

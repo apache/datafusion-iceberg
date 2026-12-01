@@ -19,8 +19,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
-use datafusion::error::Result;
-use iceberg::Catalog;
 
 use super::builder::IcebergCatalogProviderBuilder;
 use super::schema::IcebergSchemaProvider;
@@ -35,11 +33,6 @@ impl IcebergCatalogProvider {
     /// Configures catalog-backed tables, detached tables, or historical snapshots.
     pub fn builder() -> IcebergCatalogProviderBuilder {
         IcebergCatalogProviderBuilder::default()
-    }
-
-    /// Discovers namespaces and table names in the given Iceberg catalog.
-    pub async fn try_new(client: Arc<dyn Catalog>) -> Result<Self> {
-        Self::builder().with_iceberg_catalog(client).build().await
     }
 }
 

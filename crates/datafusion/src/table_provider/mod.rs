@@ -15,17 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Iceberg table providers for DataFusion.
-//!
-//! The catalog-backed provider refreshes table metadata for reads and writes.
-//! The static provider reads a fixed table snapshot.
+//! DataFusion table access for live and detached Iceberg tables.
 
-mod catalog_table_provider;
 mod factory;
 mod provider;
-mod static_table_provider;
 
-pub use catalog_table_provider::IcebergCatalogTableProvider;
 pub use factory::IcebergTableProviderFactory;
-pub use provider::IcebergTableProvider;
-pub use static_table_provider::IcebergStaticTableProvider;
+pub use provider::{IcebergTableProvider, IcebergTableSource};

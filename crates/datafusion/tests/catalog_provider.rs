@@ -56,7 +56,12 @@ async fn test_provider_plan_stream_schema() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::builder()
+                .with_iceberg_catalog(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
 
     let provider = ctx.catalog("catalog").unwrap();
@@ -78,12 +83,14 @@ async fn test_provider_plan_stream_schema() -> Result<(), Box<dyn Error>> {
         .await
         .unwrap();
 
+    let logical_schema = df.schema().inner().clone();
     let task_ctx = Arc::new(df.task_ctx());
     let plan = df.create_physical_plan().await.unwrap();
     assert_eq!(plan.properties().partitioning.partition_count(), 1);
     let stream = plan.execute(0, task_ctx).unwrap();
 
     // Ensure both the plan and the stream conform to the same schema
+    assert_eq!(logical_schema.fields(), plan.schema().fields());
     assert_eq!(plan.schema(), stream.schema());
     assert_eq!(
         stream.schema().as_ref(),
@@ -111,7 +118,12 @@ async fn test_provider_list_table_names() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::builder()
+                .with_iceberg_catalog(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
 
     let provider = ctx.catalog("catalog").unwrap();
@@ -144,7 +156,12 @@ async fn test_provider_list_schema_names() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::builder()
+                .with_iceberg_catalog(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
 
     let provider = ctx.catalog("catalog").unwrap();
