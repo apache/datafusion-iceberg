@@ -82,10 +82,10 @@ impl IcebergWriteExec {
     ///
     /// `input`'s columns are matched to the table's by name. For a partitioned
     /// table, `input` must also carry the partition values that
-    /// [`project_with_partition`](super::project_with_partition) adds, or this
-    /// returns an error.
+    /// [`project_with_partition`](super::project_with_partition) adds;
+    /// otherwise this returns a plan error.
     pub fn try_new(table: Table, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
-        let required_ordering = Self::required_ordering(&table, &input)?;
+        let required_ordering = Self::partition_ordering(&table, &input)?;
         let plan_properties =
             Self::compute_properties(&input, Self::make_result_schema());
 
@@ -103,10 +103,11 @@ impl IcebergWriteExec {
         &self.table
     }
 
-    /// Without fanout, a partitioned table is written by the clustered writer,
-    /// which needs each task's rows sorted by `_partition`. An invalid fanout
-    /// property declares no requirement; `execute` reports it.
-    fn required_ordering(
+    /// The ordering `input` must have. Without fanout, a partitioned table is
+    /// written by the clustered writer, which needs each task's rows sorted by
+    /// `_partition`. An invalid fanout property requires none; `execute`
+    /// reports it.
+    fn partition_ordering(
         table: &Table,
         input: &Arc<dyn ExecutionPlan>,
     ) -> Result<Option<OrderingRequirements>> {
@@ -116,7 +117,7 @@ impl IcebergWriteExec {
         }
         let partition = col(PROJECTED_PARTITION_VALUE_COLUMN, &input.schema()).map_err(|_| {
             plan_datafusion_err!(
-                "Partitioned table {} is written without a '{PROJECTED_PARTITION_VALUE_COLUMN}' column; add it with project_with_partition",
+                "Writing partitioned table {} requires a '{PROJECTED_PARTITION_VALUE_COLUMN}' column; add it with project_with_partition",
                 table.identifier()
             )
         })?;

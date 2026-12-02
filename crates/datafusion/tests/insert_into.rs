@@ -663,7 +663,7 @@ async fn inserts_into_an_unpartitioned_table_without_fanout() -> Result<(), Box<
     Ok(())
 }
 
-/// A partitioned table's writer needs the partition values, so building a write
+/// The writer of a partitioned table needs the partition values, so a write
 /// over input without them fails at planning.
 #[tokio::test]
 async fn rejects_partitioned_writes_without_partition_values()
@@ -686,7 +686,7 @@ async fn rejects_partitioned_writes_without_partition_values()
 
     let error = IcebergWriteExec::try_new(table.table().clone(), input).unwrap_err();
 
-    insta::assert_snapshot!(error, @"Error during planning: Partitioned table default.t is written without a '_partition' column; add it with project_with_partition");
+    insta::assert_snapshot!(error, @"Error during planning: Writing partitioned table default.t requires a '_partition' column; add it with project_with_partition");
 
     Ok(())
 }
