@@ -99,7 +99,7 @@ The base table provider reports every filter as `Inexact`, so DataFusion re-appl
 input
  → project_with_partition  partitioned tables only: appends a `_partition` struct column computed by `PartitionExpr`; `IcebergWriteExec::try_new` rejects a partitioned write without it
  → repartition             hash on `_partition` for identity/bucket transforms, otherwise round-robin; uses session target_partitions. Currently removed by the optimizer, since IcebergWriteExec doesn't require it
- → (optimizer) sort        on `_partition`: IcebergWriteExec requires it for partitioned tables when table property `write.datafusion.fanout.enabled` is false (default: true)
+ → (optimizer) sort        on `_partition` in each write task: IcebergWriteExec requires it for partitioned tables when table property `write.datafusion.fanout.enabled` is false (default: true)
  → IcebergWriteExec        per partition: `TaskWriter` writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
  → CoalescePartitionsExec
  → IcebergCommitExec       single partition: one `fast_append` transaction; outputs a `count` row

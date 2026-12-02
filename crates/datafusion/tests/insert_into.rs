@@ -16,7 +16,7 @@
 // under the License.
 
 //! `INSERT INTO` through a catalog-backed provider: plain, nested and
-//! partitioned tables.
+//! partitioned tables, and the plans that write them.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -537,12 +537,16 @@ async fn rejects_non_append_inserts() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-/// Inserts four rows into a new table `t (id, cat)`, partitioned by `transform` of
-/// `cat` if given and written with or without fanout, and returns the insert's
-/// plan and the rows read back.
+/// The rows the insert tests write, in a single input partition.
+const ROWS: &str = "VALUES (1, 1), (2, 2), (3, 1), (4, 2)";
+
+/// Inserts the rows `source` returns into a new table `t (id, cat)`, partitioned
+/// by `transform` of `cat` if given and written with or without fanout, and
+/// returns the insert's plan and the rows read back.
 async fn insert(
     transform: Option<Transform>,
     fanout: bool,
+    source: &str,
 ) -> Result<(String, String), Box<dyn Error>> {
     let fixtures = FixtureCatalog::try_new().await?;
     let mut table = fixtures
@@ -575,7 +579,7 @@ async fn insert(
         .await?;
 
     let (plan, _) = harness
-        .query("INSERT INTO iceberg.default.t VALUES (1, 1), (2, 2), (3, 1), (4, 2)")
+        .query(&format!("INSERT INTO iceberg.default.t {source}"))
         .await?;
     let (_, rows) = harness
         .query("SELECT * FROM iceberg.default.t ORDER BY id")
@@ -588,7 +592,7 @@ async fn insert(
 #[tokio::test]
 async fn sorts_partitioned_writes_by_partition_without_fanout()
 -> Result<(), Box<dyn Error>> {
-    let (plan, rows) = insert(Some(Transform::Identity), false).await?;
+    let (plan, rows) = insert(Some(Transform::Identity), false, ROWS).await?;
 
     insta::assert_snapshot!(plan, @r#"
     IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
@@ -611,10 +615,45 @@ async fn sorts_partitioned_writes_by_partition_without_fanout()
     Ok(())
 }
 
+/// Each input partition is written by its own task, so the sort keeps the
+/// partitions apart rather than merging them, and the write stays parallel.
+#[tokio::test]
+async fn sorts_each_input_partition_without_fanout() -> Result<(), Box<dyn Error>> {
+    let (plan, rows) = insert(
+        Some(Transform::Identity),
+        false,
+        "VALUES (1, 1), (2, 2) UNION ALL VALUES (3, 1), (4, 2)",
+    )
+    .await?;
+
+    insta::assert_snapshot!(plan, @r#"
+    IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
+      CoalescePartitionsExec
+        IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+          SortExec: expr=[_partition@2 ASC], preserve_partitioning=[true]
+            ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+              UnionExec
+                DataSourceExec: partitions=1, partition_sizes=[1]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+    insta::assert_snapshot!(rows, @r"
+    +----+-----+
+    | id | cat |
+    +----+-----+
+    | 1  | 1   |
+    | 2  | 2   |
+    | 3  | 1   |
+    | 4  | 2   |
+    +----+-----+
+    ");
+
+    Ok(())
+}
+
 /// The fanout writer accepts rows in any order, so no sort is required.
 #[tokio::test]
 async fn writes_partitioned_tables_unsorted_with_fanout() -> Result<(), Box<dyn Error>> {
-    let (plan, rows) = insert(Some(Transform::Identity), true).await?;
+    let (plan, rows) = insert(Some(Transform::Identity), true, ROWS).await?;
 
     insta::assert_snapshot!(plan, @r#"
     IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
@@ -641,7 +680,7 @@ async fn writes_partitioned_tables_unsorted_with_fanout() -> Result<(), Box<dyn 
 #[tokio::test]
 async fn inserts_into_an_unpartitioned_table_without_fanout() -> Result<(), Box<dyn Error>>
 {
-    let (plan, rows) = insert(None, false).await?;
+    let (plan, rows) = insert(None, false, ROWS).await?;
 
     insta::assert_snapshot!(plan, @r#"
     IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
