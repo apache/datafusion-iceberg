@@ -27,8 +27,8 @@ mod tests {
     use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
     use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProviderFactory};
     use iceberg_datafusion_test_tools::{
-        FixtureCatalog, IcebergTestHarness, ReadCountingStorageFactory,
-        create_taxi_table, create_taxi_table_with_row_group_size,
+        FixtureCatalog, IcebergTestHarness, ReadCountingStorageFactory, TaxiTableOptions,
+        create_taxi_table,
     };
 
     #[tokio::test]
@@ -240,7 +240,12 @@ mod tests {
                     storage.clone(),
                 )),
             )
-            .with_table(create_taxi_table_with_row_group_size(5_000).await?)
+            .with_table(
+                TaxiTableOptions::default()
+                    .with_rows_per_group(5_000)
+                    .create()
+                    .await?,
+            )
             .with_config_option("datafusion.execution.parquet.enable_page_index", false)
             .with_config_option("datafusion.execution.parquet.pruning", true)
             .build()
