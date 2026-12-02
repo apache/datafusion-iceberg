@@ -44,7 +44,8 @@ extensions_options! {
     /// Rust callers can supply the complete reader options for scans planned with
     /// this config. These take precedence over individual SQL reader settings,
     /// including DataFusion's batch size and Parquet options. Omitted fields use
-    /// Iceberg's defaults. File planning still uses the execution config.
+    /// Iceberg's defaults. The session's `iceberg.execution.eager_file_planning`
+    /// setting still controls when the scan discovers files.
     /// ```
     /// use std::sync::Arc;
     /// use datafusion::prelude::SessionConfig;
@@ -117,8 +118,6 @@ config_namespace! {
         pub preload_column_index: bool, default = ParquetReadOptions::default().preload_column_index()
         /// Preload the Parquet offset index.
         pub preload_offset_index: bool, default = ParquetReadOptions::default().preload_offset_index()
-        /// Stored page-index preference. Iceberg overrides it per file based on predicates and deletes.
-        pub preload_page_index: bool, default = ParquetReadOptions::default().preload_page_index()
     }
 }
 
@@ -157,7 +156,6 @@ pub(crate) fn arrow_reader_options(config: &SessionConfig) -> ArrowReaderOptions
         .with_range_fetch_concurrency(io.range_fetch_concurrency)
         .with_preload_column_index(io.preload_column_index)
         .with_preload_offset_index(io.preload_offset_index)
-        .with_preload_page_index(io.preload_page_index)
         .build();
     let options = ArrowReaderOptions::builder()
         .with_batch_size(config.batch_size())
@@ -177,6 +175,48 @@ pub(crate) fn arrow_reader_options(config: &SessionConfig) -> ArrowReaderOptions
 mod tests {
     use super::*;
     use datafusion::prelude::SessionContext;
+
+    #[test]
+    fn session_settings_reach_the_iceberg_reader() {
+        let config = SessionConfig::new();
+        let defaults = ArrowReaderOptions::builder()
+            .with_batch_size(config.batch_size())
+            .with_row_selection_enabled(true)
+            .with_bloom_filter_enabled(true)
+            .with_data_file_concurrency_limit(1)
+            .build();
+        assert_eq!(arrow_reader_options(&config), defaults);
+
+        let config = config
+            .with_option_extension(IcebergDataFusionConfig::default())
+            .set_usize("datafusion.execution.batch_size", 512)
+            .set_bool("datafusion.execution.parquet.pruning", false)
+            .set_bool("datafusion.execution.parquet.enable_page_index", false)
+            .set_bool("datafusion.execution.parquet.bloom_filter_on_read", false)
+            .set_usize("datafusion.execution.parquet.metadata_size_hint", 8192)
+            .set_usize("iceberg.execution.data_file_concurrency_limit", 3)
+            .set_u64("iceberg.execution.parquet.range_coalesce_bytes", 2048)
+            .set_usize("iceberg.execution.parquet.range_fetch_concurrency", 2)
+            .set_bool("iceberg.execution.parquet.preload_column_index", false)
+            .set_bool("iceberg.execution.parquet.preload_offset_index", false);
+        let expected = ArrowReaderOptions::builder()
+            .with_batch_size(512)
+            .with_row_group_filtering_enabled(false)
+            .with_row_selection_enabled(false)
+            .with_bloom_filter_enabled(false)
+            .with_data_file_concurrency_limit(3)
+            .with_parquet_options(
+                ParquetReadOptions::builder()
+                    .with_metadata_size_hint(8192)
+                    .with_range_coalesce_bytes(2048)
+                    .with_range_fetch_concurrency(2)
+                    .with_preload_column_index(false)
+                    .with_preload_offset_index(false)
+                    .build(),
+            )
+            .build();
+        assert_eq!(arrow_reader_options(&config), expected);
+    }
 
     #[tokio::test]
     async fn sql_can_delegate_file_concurrency_to_iceberg()

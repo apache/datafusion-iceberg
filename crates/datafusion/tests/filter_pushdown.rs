@@ -270,10 +270,8 @@ mod tests {
         +-------+
         ");
         assert_eq!(pruned_rows, unpruned_rows);
-        assert!(
-            pruned_reads < unpruned_reads,
-            "pruning read {pruned_reads} ranges; disabling it read {unpruned_reads}"
-        );
+        assert_eq!(pruned_reads, 2);
+        assert_eq!(unpruned_reads, 6);
         Ok(())
     }
 }

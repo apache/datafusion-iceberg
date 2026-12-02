@@ -74,7 +74,8 @@ impl Debug for IcebergDataSource {
 impl IcebergDataSource {
     /// Starts source construction with session reader settings and explicit local
     /// storage/runtime resources. `reader` must use the supplied `file_io`.
-    /// Reader options come from the session's typed `iceberg::arrow::ArrowReaderOptions`
+    /// This replaces any options already set on `reader`. The new options come
+    /// from the session's typed `iceberg::arrow::ArrowReaderOptions`
     /// extension when present, otherwise from the DataFusion and Iceberg SQL settings.
     /// A later [`IcebergDataSourceBuilder::with_reader`] overrides these defaults.
     /// No discovery or current-runtime lookup is performed, even with eager
