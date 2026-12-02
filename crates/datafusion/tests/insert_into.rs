@@ -63,7 +63,7 @@ async fn test_insert_into() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::from_catalog(fixtures.catalog())
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
                 .build()
                 .await?,
         ),
@@ -200,7 +200,7 @@ async fn test_insert_into_nested() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::from_catalog(fixtures.catalog())
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
                 .build()
                 .await?,
         ),
@@ -384,7 +384,7 @@ async fn test_insert_into_partitioned() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::from_catalog(fixtures.catalog())
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
                 .build()
                 .await?,
         ),

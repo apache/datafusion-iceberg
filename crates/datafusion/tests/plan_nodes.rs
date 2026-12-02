@@ -107,7 +107,7 @@ async fn run_source(
     ctx: &SessionContext,
 ) -> Result<String, Box<dyn Error>> {
     let exec = DataSourceExec::from_data_source(source.clone());
-    run(exec.as_ref(), ctx).await
+    run(&CoalescePartitionsExec::new(exec), ctx).await
 }
 
 /// Returns the first node of type `T` in `plan`, depth first.
@@ -135,7 +135,7 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::from_catalog(fixtures.catalog())
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
                 .build()
                 .await?,
         ),

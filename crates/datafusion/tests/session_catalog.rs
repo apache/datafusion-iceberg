@@ -47,13 +47,14 @@ async fn scoped_catalog_uses_the_same_identity_for_lookup_and_commit()
     let alice = IcebergSession::builder()
         .session_id("alice-session".into())
         .build();
-    let warehouse = IcebergCatalogProvider::from_session_catalog(backend.clone(), alice)
-        .build()
-        .await?;
+    let warehouse =
+        IcebergCatalogProvider::session_catalog_builder(backend.clone(), alice)
+            .build()
+            .await?;
     let bob = IcebergSession::builder()
         .session_id("bob-session".into())
         .build();
-    let reporting = IcebergCatalogProvider::from_session_catalog(backend.clone(), bob)
+    let reporting = IcebergCatalogProvider::session_catalog_builder(backend.clone(), bob)
         .with_fixed_tables([TableIdent::new(sales, "orders".into())])
         .build()
         .await?;

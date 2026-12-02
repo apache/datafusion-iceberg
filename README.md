@@ -81,11 +81,11 @@ it does not create one. For catalog-backed access and inserts, register an
 ## Register an Iceberg catalog
 
 Pass a REST client, an in-memory catalog, or a caching wrapper to
-`IcebergCatalogProvider::from_catalog(client).build().await?`. To expose a fixed
+`IcebergCatalogProvider::catalog_builder(client).build().await?`. To expose a fixed
 set of writable tables, supply their identifiers before building.
 
 ```rust
-let reporting = IcebergCatalogProvider::from_catalog(client)
+let reporting = IcebergCatalogProvider::catalog_builder(client)
     .with_fixed_tables([TableIdent::from_strs(["sales", "orders"])?])
     .build().await?;
 let archive = IcebergCatalogProvider::static_builder()

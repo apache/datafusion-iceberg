@@ -38,7 +38,7 @@ pub struct IcebergCatalogProvider {
 impl IcebergCatalogProvider {
     /// Starts a live catalog builder with a REST client, in-memory catalog, or caching wrapper.
     /// By default, building the provider discovers namespaces and table names.
-    pub fn from_catalog(catalog: Arc<dyn Catalog>) -> IcebergCatalogProviderBuilder {
+    pub fn catalog_builder(catalog: Arc<dyn Catalog>) -> IcebergCatalogProviderBuilder {
         IcebergCatalogProviderBuilder {
             catalog,
             fixed_tables: None,
@@ -47,11 +47,11 @@ impl IcebergCatalogProvider {
 
     /// Binds a shared Iceberg session catalog to one application-supplied context.
     /// Discovery, reads and commits use this context for the provider's lifetime.
-    pub fn from_session_catalog(
+    pub fn session_catalog_builder(
         catalog: Arc<dyn SessionCatalog>,
         context: SessionContext,
     ) -> IcebergCatalogProviderBuilder {
-        Self::from_catalog(Arc::new(BoundCatalog::new(catalog, context)))
+        Self::catalog_builder(Arc::new(BoundCatalog::new(catalog, context)))
     }
 
     /// Starts an empty catalog of detached tables and historical snapshots.

@@ -64,7 +64,7 @@ impl FixtureCatalog {
     }
 
     /// The underlying Iceberg catalog, e.g. to pass to
-    /// `IcebergCatalogProvider::from_catalog(..)`.
+    /// `IcebergCatalogProvider::catalog_builder(..)`.
     pub fn catalog(&self) -> Arc<dyn Catalog> {
         self.catalog.clone()
     }
