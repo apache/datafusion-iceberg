@@ -267,17 +267,11 @@ impl DataSource for IcebergDataSource {
                 task_context: &context,
             },
         )?;
-        let file_scan_tasks = MetricBuilder::new(&self.metrics)
-            .with_category(MetricCategory::Rows)
-            .counter("file_scan_tasks", partition);
         let bytes_scanned = MetricBuilder::new(&self.metrics)
             .with_type(MetricType::Summary)
             .with_category(MetricCategory::Bytes)
             .counter("bytes_scanned", partition);
 
-        // Counts pulled tasks, not storage opens: concurrent readers may buffer tasks
-        // that are never opened if the scan is cancelled.
-        let tasks = tasks.inspect_ok(move |_| file_scan_tasks.add(1)).boxed();
         let result = self
             .reader
             .clone()

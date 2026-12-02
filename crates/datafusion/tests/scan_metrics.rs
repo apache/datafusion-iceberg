@@ -29,7 +29,7 @@ use iceberg_datafusion_test_tools::{
 };
 
 #[tokio::test]
-async fn lazy_scan_reports_tasks_and_bytes_even_when_no_rows_match() -> Result<()> {
+async fn lazy_scan_reports_bytes_even_when_no_rows_match() -> Result<()> {
     let (_, explain) = IcebergTestHarness::builder()
         .with_iceberg_table_factory(IcebergTableProviderFactory::new())
         .with_table(create_taxi_table().await?)
@@ -42,14 +42,14 @@ async fn lazy_scan_reports_tasks_and_bytes_even_when_no_rows_match() -> Result<(
         .await?;
 
     insta::assert_snapshot!(explain, @"
-    +-------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
-    | plan_type         | plan                                                                                                                                                                                                                                                                                |
-    +-------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
-    | Plan with Metrics | FilterExec: pickup_date@1 <= 2024-01-10 AND fare_amount@0 = 12.345, projection=[fare_amount@0], metrics=[output_rows=0, output_bytes=0.0 B, output_batches=0, selectivity=N/A (0/0)]                                                                                                |
-    |                   |   CooperativeExec, metrics=[]                                                                                                                                                                                                                                                       |
-    |                   |     DataSourceExec: format=iceberg, projection=[fare_amount, pickup_date], provider=lazy, predicate=(pickup_date <= 2024-01-10) AND (fare_amount = 12.345), metrics=[output_rows=0, output_bytes=0.0 B, output_batches=0, batches_split=0, bytes_scanned=2.1 MB, file_scan_tasks=3] |
-    |                   |                                                                                                                                                                                                                                                                                     |
-    +-------------------+-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    +-------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    | plan_type         | plan                                                                                                                                                                                                                                                             |
+    +-------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
+    | Plan with Metrics | FilterExec: pickup_date@1 <= 2024-01-10 AND fare_amount@0 = 12.345, projection=[fare_amount@0], metrics=[output_rows=0, output_bytes=0.0 B, output_batches=0, selectivity=N/A (0/0)]                                                                             |
+    |                   |   CooperativeExec, metrics=[]                                                                                                                                                                                                                                    |
+    |                   |     DataSourceExec: format=iceberg, projection=[fare_amount, pickup_date], provider=lazy, predicate=(pickup_date <= 2024-01-10) AND (fare_amount = 12.345), metrics=[output_rows=0, output_bytes=0.0 B, output_batches=0, batches_split=0, bytes_scanned=2.1 MB] |
+    |                   |                                                                                                                                                                                                                                                                  |
+    +-------------------+------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------+
     ");
     Ok(())
 }
