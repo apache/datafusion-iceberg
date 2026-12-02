@@ -78,6 +78,22 @@ it does not create one. For catalog-backed access and inserts, register an
 [catalog provider](crates/datafusion/tests/catalog_provider.rs) and
 [insert](crates/datafusion/tests/insert_into.rs) tests for examples.
 
+## Register an Iceberg catalog
+
+Pass a REST client, an in-memory catalog, or a caching wrapper to
+`IcebergCatalogProvider::catalog_builder(client).build().await?`. To expose a fixed
+set of writable tables, supply their identifiers before building.
+
+```rust
+let reporting = IcebergCatalogProvider::catalog_builder(client)
+    .with_fixed_tables([TableIdent::from_strs(["sales", "orders"])?])
+    .build().await?;
+let archive = IcebergCatalogProvider::static_builder()
+    .add_static_table(orders)
+    .add_snapshot(shipments, snapshot_id)
+    .build()?;
+```
+
 The workspace uses a pinned `iceberg-rust` Git revision. Applications that
 also depend on Iceberg crates should use the same revision shown in
 [`Cargo.toml`](Cargo.toml) so Cargo uses one Iceberg crate source.

@@ -28,10 +28,10 @@ use iceberg::TableIdent;
 use iceberg::io::{FileIOBuilder, LocalFsStorageFactory, StorageFactory};
 use iceberg::table::StaticTable;
 
-use super::IcebergStaticTableProvider;
+use super::IcebergTableProvider;
 use crate::to_datafusion_error;
 
-/// A factory that implements DataFusion's `TableProviderFactory` to create [`IcebergStaticTableProvider`] instances.
+/// A factory that implements DataFusion's `TableProviderFactory` to create [`IcebergTableProvider`] instances.
 ///
 /// # Example
 ///
@@ -144,7 +144,7 @@ impl TableProviderFactory for IcebergTableProviderFactory {
         .await?
         .into_table();
 
-        let provider = IcebergStaticTableProvider::try_new_from_table(table)?;
+        let provider = IcebergTableProvider::from_table(table, None)?;
 
         Ok(Arc::new(provider))
     }
@@ -321,6 +321,8 @@ mod tests {
             .table_provider(table_ref)
             .await
             .expect("table not found");
+
+        assert!(table_provider.is::<IcebergTableProvider>());
 
         // Check the schema of the created table
         let expected_schema = table_metadata_v2_schema();

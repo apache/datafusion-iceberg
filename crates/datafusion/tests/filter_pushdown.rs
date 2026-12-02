@@ -203,7 +203,11 @@ mod tests {
         let ctx = SessionContext::new();
         ctx.register_catalog(
             "catalog",
-            Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+            Arc::new(
+                IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                    .build()
+                    .await?,
+            ),
         );
         let records = ctx
             .sql("select * from catalog.ns.t1 where (foo > 1 and length(bar) = 1 ) or bar is null")

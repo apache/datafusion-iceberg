@@ -25,12 +25,17 @@ use std::sync::Arc;
 use datafusion::arrow::array::{Array, UInt64Array};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::pretty::pretty_format_batches;
+use datafusion::datasource::TableProvider;
+use datafusion::error::DataFusionError;
 use datafusion::execution::context::{SessionConfig, SessionContext};
+use datafusion::logical_expr::dml::InsertOp;
+use datafusion::physical_plan::{displayable, empty::EmptyExec};
 use iceberg::TableIdent;
 use iceberg::spec::{
-    Literal, NestedField, PrimitiveType, Schema, Struct, StructType, Transform, Type,
+    Literal, NestedField, PrimitiveType, Schema, Struct, StructType, TableProperties,
+    Transform, Type,
 };
-use iceberg_datafusion::IcebergCatalogProvider;
+use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
 use iceberg_datafusion_test_tools::{FixtureCatalog, display_schema};
 
 #[tokio::test]
@@ -57,7 +62,11 @@ async fn test_insert_into() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
 
     // Verify table schema
@@ -190,7 +199,11 @@ async fn test_insert_into_nested() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
 
     // Verify table schema
@@ -370,7 +383,11 @@ async fn test_insert_into_partitioned() -> Result<(), Box<dyn Error>> {
         SessionContext::new_with_config(SessionConfig::new().with_target_partitions(1));
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
 
     // Insert data with multiple partition values in a single batch
@@ -487,5 +504,75 @@ async fn test_insert_into_partitioned() -> Result<(), Box<dyn Error>> {
         "Expected partition directory: {clothing_path}"
     );
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_non_append_inserts() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let ident = TableIdent::from_strs(["sales", "orders"])?;
+    let schema = Schema::builder()
+        .with_fields([NestedField::required(
+            1,
+            "id",
+            Type::Primitive(PrimitiveType::Int),
+        )
+        .into()])
+        .build()?;
+    fixtures.table(ident.clone(), schema).create().await?;
+    let provider = IcebergTableProvider::from_catalog(fixtures.catalog(), ident).await?;
+    let ctx = SessionContext::new();
+    for op in [InsertOp::Overwrite, InsertOp::Replace] {
+        let input = Arc::new(EmptyExec::new(provider.schema()));
+        let error = provider
+            .insert_into(&ctx.state(), input, op)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, DataFusionError::NotImplemented(ref message)
+            if message == &format!("IcebergTableProvider supports only append inserts, got {op}")),
+            "{error}"
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn partitioned_insert_sorts_only_for_clustered_writers()
+-> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let ctx = SessionContext::new();
+    let schema = Schema::builder()
+        .with_fields([NestedField::required(
+            1,
+            "id",
+            Type::Primitive(PrimitiveType::Int),
+        )
+        .into()])
+        .build()?;
+    for (name, fanout) in [("clustered", false), ("fanout", true)] {
+        let ident = TableIdent::from_strs(["sales", name])?;
+        fixtures
+            .table(ident.clone(), schema.clone())
+            .partition_by("id", Transform::Identity)
+            .property(
+                TableProperties::PROPERTY_DATAFUSION_WRITE_FANOUT_ENABLED,
+                fanout.to_string(),
+            )
+            .create()
+            .await?;
+        let provider =
+            IcebergTableProvider::from_catalog(fixtures.catalog(), ident).await?;
+        let input = Arc::new(EmptyExec::new(provider.schema()));
+        let plan = provider
+            .insert_into(&ctx.state(), input, InsertOp::Append)
+            .await?;
+        let plan = displayable(plan.as_ref()).indent(false).to_string();
+        assert_eq!(
+            plan.contains("SortExec"),
+            !fanout,
+            "{name} write plan:\n{plan}"
+        );
+    }
     Ok(())
 }
