@@ -98,7 +98,7 @@ The base table provider reports every filter as `Inexact`, so DataFusion re-appl
 ```
 input
  → project_with_partition  partitioned tables only: appends a `_partition` struct column computed by `PartitionExpr`
- → repartition             hash on `_partition` for identity/bucket transforms, otherwise round-robin; uses session target_partitions
+ → repartition             hash on `_partition` for identity/bucket transforms, otherwise round-robin; uses session target_partitions. Currently removed by the physical optimizer, since IcebergWriteExec doesn't require it (follow-up)
  → (optimizer) sort        on `_partition`, which IcebergWriteExec requires when table property `write.datafusion.fanout.enabled` is false (default: true)
  → IcebergWriteExec        per partition: `TaskWriter` writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
  → CoalescePartitionsExec
