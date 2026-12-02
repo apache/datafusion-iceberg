@@ -24,7 +24,9 @@ use datafusion::arrow::buffer::{Buffer, OffsetBuffer};
 use datafusion::arrow::datatypes::{
     DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
-use datafusion::common::{internal_err, not_impl_err, tree_node::TreeNodeRecursion};
+use datafusion::common::{
+    internal_err, not_impl_err, plan_datafusion_err, tree_node::TreeNodeRecursion,
+};
 use datafusion::error::DataFusionError;
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
@@ -71,6 +73,7 @@ pub struct IcebergWriteExec {
     input: Arc<dyn ExecutionPlan>,
     result_schema: ArrowSchemaRef,
     plan_properties: Arc<PlanProperties>,
+    required_ordering: Option<OrderingRequirements>,
 }
 
 impl IcebergWriteExec {
@@ -79,22 +82,50 @@ impl IcebergWriteExec {
     ///
     /// `input`'s columns are matched to the table's by name. For a partitioned
     /// table, `input` must also carry the partition values that
-    /// [`project_with_partition`](super::project_with_partition) adds.
-    pub fn new(table: Table, input: Arc<dyn ExecutionPlan>) -> Self {
+    /// [`project_with_partition`](super::project_with_partition) adds, or this
+    /// returns an error.
+    pub fn try_new(table: Table, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
+        let required_ordering = Self::required_ordering(&table, &input)?;
         let plan_properties =
             Self::compute_properties(&input, Self::make_result_schema());
 
-        Self {
+        Ok(Self {
             table,
             input,
             result_schema: Self::make_result_schema(),
             plan_properties,
-        }
+            required_ordering,
+        })
     }
 
     /// The table this node writes to, as loaded when the node was planned.
     pub fn table(&self) -> &Table {
         &self.table
+    }
+
+    /// Without fanout, a partitioned table is written by the clustered writer,
+    /// which needs each task's rows sorted by `_partition`. An invalid fanout
+    /// property declares no requirement; `execute` reports it.
+    fn required_ordering(
+        table: &Table,
+        input: &Arc<dyn ExecutionPlan>,
+    ) -> Result<Option<OrderingRequirements>> {
+        let metadata = table.metadata();
+        if metadata.default_partition_spec().is_unpartitioned() {
+            return Ok(None);
+        }
+        let partition = col(PROJECTED_PARTITION_VALUE_COLUMN, &input.schema()).map_err(|_| {
+            plan_datafusion_err!(
+                "Partitioned table {} is written without a '{PROJECTED_PARTITION_VALUE_COLUMN}' column; add it with project_with_partition",
+                table.identifier()
+            )
+        })?;
+        let fanout = metadata
+            .table_properties()
+            .write_datafusion_fanout_enabled();
+        Ok(matches!(fanout, Ok(false)).then(|| {
+            LexOrdering::from([PhysicalSortExpr::new_default(partition)]).into()
+        }))
     }
 
     fn compute_properties(
@@ -179,23 +210,8 @@ impl ExecutionPlan for IcebergWriteExec {
         vec![false]
     }
 
-    /// Without fanout, a partitioned table is written by the clustered writer, which
-    /// needs each task's rows sorted by `_partition`. An invalid fanout property
-    /// declares no requirement; `execute` reports it.
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
-        let metadata = self.table.metadata();
-        let fanout = metadata
-            .table_properties()
-            .write_datafusion_fanout_enabled();
-        let clustered = !metadata.default_partition_spec().is_unpartitioned()
-            && matches!(fanout, Ok(false));
-        let ordering = match col(PROJECTED_PARTITION_VALUE_COLUMN, &self.input.schema()) {
-            Ok(partition) if clustered => {
-                Some(LexOrdering::from([PhysicalSortExpr::new_default(partition)]).into())
-            }
-            _ => None,
-        };
-        vec![ordering]
+        vec![self.required_ordering.clone()]
     }
 
     fn maintains_input_order(&self) -> Vec<bool> {
@@ -229,10 +245,10 @@ impl ExecutionPlan for IcebergWriteExec {
             );
         }
 
-        Ok(Arc::new(Self::new(
+        Ok(Arc::new(Self::try_new(
             self.table.clone(),
             Arc::clone(&children[0]),
-        )))
+        )?))
     }
 
     /// Executes the write operation for the given partition.
@@ -623,7 +639,7 @@ mod tests {
         ));
 
         // 4. Create IcebergWriteExec
-        let write_exec = IcebergWriteExec::new(table.clone(), input_plan);
+        let write_exec = IcebergWriteExec::try_new(table.clone(), input_plan)?;
 
         // 5. Execute the plan
         let task_ctx = Arc::new(TaskContext::default());
@@ -761,7 +777,7 @@ mod tests {
         ]));
         let input = Arc::new(MockExecutionPlan::new(table_schema.clone(), vec![]));
 
-        let write_exec = IcebergWriteExec::new(table, input);
+        let write_exec = IcebergWriteExec::try_new(table, input)?;
 
         assert_eq!(
             write_exec.schema().as_ref(),

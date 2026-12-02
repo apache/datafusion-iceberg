@@ -226,8 +226,10 @@ impl TableProvider for IcebergTableProvider {
         let repartitioned_plan =
             repartition(plan_with_partition, table.metadata_ref(), target_partitions)?;
 
-        let write_plan =
-            Arc::new(IcebergWriteExec::new(table.clone(), repartitioned_plan));
+        let write_plan = Arc::new(IcebergWriteExec::try_new(
+            table.clone(),
+            repartitioned_plan,
+        )?);
 
         // Merge the outputs of write_plan into one so we can commit all files together
         let coalesce_partitions = Arc::new(CoalescePartitionsExec::new(write_plan));

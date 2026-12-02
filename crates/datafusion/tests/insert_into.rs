@@ -29,12 +29,12 @@ use datafusion::datasource::TableProvider;
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::physical_plan::{displayable, empty::EmptyExec};
+use datafusion::physical_plan::empty::EmptyExec;
 use iceberg::TableIdent;
 use iceberg::spec::{
-    Literal, NestedField, PrimitiveType, Schema, Struct, StructType, TableProperties,
-    Transform, Type,
+    Literal, NestedField, PrimitiveType, Schema, Struct, StructType, Transform, Type,
 };
+use iceberg_datafusion::write::IcebergWriteExec;
 use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
 use iceberg_datafusion_test_tools::{FixtureCatalog, IcebergTestHarness, display_schema};
 
@@ -659,6 +659,34 @@ async fn inserts_into_an_unpartitioned_table_without_fanout() -> Result<(), Box<
     | 4  | 2   |
     +----+-----+
     ");
+
+    Ok(())
+}
+
+/// A partitioned table's writer needs the partition values, so building a write
+/// over input without them fails at planning.
+#[tokio::test]
+async fn rejects_partitioned_writes_without_partition_values()
+-> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let table = fixtures
+        .table(
+            TableIdent::from_strs(["default", "t"])?,
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                        .into(),
+                ])
+                .build()?,
+        )
+        .partition_by("id", Transform::Identity)
+        .create()
+        .await?;
+    let input = Arc::new(EmptyExec::new(table.schema()?));
+
+    let error = IcebergWriteExec::try_new(table.table().clone(), input).unwrap_err();
+
+    insta::assert_snapshot!(error, @"Error during planning: Partitioned table default.t is written without a '_partition' column; add it with project_with_partition");
 
     Ok(())
 }
