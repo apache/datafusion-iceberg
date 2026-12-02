@@ -56,7 +56,7 @@ async fn test_provider_plan_stream_schema() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::from_catalog(fixtures.catalog())
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
                 .build()
                 .await?,
         ),
@@ -120,7 +120,7 @@ async fn test_provider_list_table_names() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::from_catalog(fixtures.catalog())
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
                 .build()
                 .await?,
         ),
@@ -157,7 +157,7 @@ async fn test_provider_list_schema_names() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::from_catalog(fixtures.catalog())
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
                 .build()
                 .await?,
         ),
@@ -186,7 +186,7 @@ async fn fixed_catalog_exposes_only_configured_tables() -> Result<(), Box<dyn Er
         .await?;
     let other = TableIdent::from_strs(["sales", "other"])?;
     fixtures.table(other, foo_schema()).create().await?;
-    let catalog = IcebergCatalogProvider::from_catalog(fixtures.catalog())
+    let catalog = IcebergCatalogProvider::catalog_builder(fixtures.catalog())
         .with_fixed_tables([orders])
         .build()
         .await?;

@@ -135,7 +135,7 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     ctx.register_catalog(
         "catalog",
         Arc::new(
-            IcebergCatalogProvider::from_catalog(fixtures.catalog())
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
                 .build()
                 .await?,
         ),

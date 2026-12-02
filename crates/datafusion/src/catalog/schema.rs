@@ -50,6 +50,7 @@ pub(crate) struct IcebergSchemaProvider {
 #[derive(Clone, Debug)]
 enum Registration {
     Live(Arc<dyn Catalog>),
+    /// Built by `add_static` from detached table metadata.
     Static(Arc<IcebergTableProvider>),
 }
 
@@ -136,6 +137,8 @@ impl SchemaProvider for IcebergSchemaProvider {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        // Iceberg's Flink SQL convention uses `table$history` and `table$snapshots`.
+        // https://iceberg.apache.org/docs/latest/flink-queries/#inspecting-tables
         let (table_name, metadata_table_type) = match name.split_once('$') {
             Some((table_name, metadata_table_name)) => {
                 let metadata_table_type =
