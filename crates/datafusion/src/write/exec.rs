@@ -78,7 +78,7 @@ pub struct IcebergWriteExec {
 
 impl IcebergWriteExec {
     /// Writes the rows of `input` to new data files of `table`, without
-    /// committing them; see [`IcebergCommitExec`](super::IcebergCommitExec).
+    /// committing them; see [`IcebergCommitSink`](super::IcebergCommitSink).
     ///
     /// `input`'s columns are matched to the table's by name. For a partitioned
     /// table, `input` must also carry the partition values that
@@ -178,8 +178,9 @@ impl IcebergWriteExec {
         })
     }
 
-    fn make_result_schema() -> ArrowSchemaRef {
-        // Define a schema.
+    /// The schema of this node's output, which
+    /// [`IcebergCommitSink`](super::IcebergCommitSink) reads.
+    pub(crate) fn make_result_schema() -> ArrowSchemaRef {
         Arc::new(ArrowSchema::new(vec![Field::new(
             DATA_FILES_COL_NAME,
             DataType::LargeBinary,

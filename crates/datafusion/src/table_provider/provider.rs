@@ -23,6 +23,7 @@ use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::utils::project_schema;
 use datafusion::common::{config_datafusion_err, exec_datafusion_err, not_impl_err};
+use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
 use datafusion::error::Result;
@@ -36,7 +37,7 @@ use iceberg::{Catalog, TableIdent};
 
 use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
 use crate::to_datafusion_error;
-use crate::write::commit::IcebergCommitExec;
+use crate::write::commit::IcebergCommitSink;
 use crate::write::exec::IcebergWriteExec;
 use crate::write::project::project_with_partition;
 use crate::write::repartition::repartition;
@@ -234,10 +235,10 @@ impl TableProvider for IcebergTableProvider {
         // Merge the outputs of write_plan into one so we can commit all files together
         let coalesce_partitions = Arc::new(CoalescePartitionsExec::new(write_plan));
 
-        Ok(Arc::new(IcebergCommitExec::new(
-            table,
-            catalog.clone(),
+        Ok(Arc::new(DataSinkExec::new(
             coalesce_partitions,
+            Arc::new(IcebergCommitSink::new(table, catalog.clone())),
+            None,
         )))
     }
 }
