@@ -17,11 +17,12 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use bytes::Bytes;
+use futures::channel::oneshot;
 use futures::stream::BoxStream;
 use iceberg::Result;
 use iceberg::io::{
@@ -42,6 +43,10 @@ pub struct ReadCountingStorageFactory {
     reads: Arc<AtomicUsize>,
     #[serde(skip)]
     opens: Arc<Mutex<HashMap<String, usize>>>,
+    #[serde(skip)]
+    paused: Arc<AtomicBool>,
+    #[serde(skip)]
+    read_started: Arc<Mutex<Option<oneshot::Sender<usize>>>>,
 }
 
 impl ReadCountingStorageFactory {
@@ -55,6 +60,15 @@ impl ReadCountingStorageFactory {
     pub fn take_reads(&self) -> usize {
         self.reads.swap(0, Ordering::Relaxed)
     }
+
+    /// Pauses subsequent data reads until the scan is dropped. The receiver reports
+    /// the first pending request's byte length, for testing cancellation during I/O.
+    pub fn pause_reads(&self) -> oneshot::Receiver<usize> {
+        let (sender, receiver) = oneshot::channel();
+        *self.read_started.lock().unwrap() = Some(sender);
+        self.paused.store(true, Ordering::Relaxed);
+        receiver
+    }
 }
 
 #[typetag::serde]
@@ -63,6 +77,8 @@ impl StorageFactory for ReadCountingStorageFactory {
         Ok(Arc::new(ReadCountingStorage {
             reads: self.reads.clone(),
             opens: self.opens.clone(),
+            paused: self.paused.clone(),
+            read_started: self.read_started.clone(),
         }))
     }
 }
@@ -73,6 +89,10 @@ struct ReadCountingStorage {
     reads: Arc<AtomicUsize>,
     #[serde(skip)]
     opens: Arc<Mutex<HashMap<String, usize>>>,
+    #[serde(skip)]
+    paused: Arc<AtomicBool>,
+    #[serde(skip)]
+    read_started: Arc<Mutex<Option<oneshot::Sender<usize>>>>,
 }
 
 #[async_trait]
@@ -100,6 +120,8 @@ impl Storage for ReadCountingStorage {
         Ok(Box::new(CountingFileRead {
             inner: LocalFsStorage::new().reader(path).await?,
             reads: self.reads.clone(),
+            paused: self.paused.clone(),
+            read_started: self.read_started.clone(),
         }))
     }
 
@@ -136,12 +158,20 @@ impl Storage for ReadCountingStorage {
 struct CountingFileRead {
     inner: Box<dyn FileRead>,
     reads: Arc<AtomicUsize>,
+    paused: Arc<AtomicBool>,
+    read_started: Arc<Mutex<Option<oneshot::Sender<usize>>>>,
 }
 
 #[async_trait]
 impl FileRead for CountingFileRead {
     async fn read(&self, range: Range<u64>) -> Result<Bytes> {
         self.reads.fetch_add(1, Ordering::Relaxed);
+        if self.paused.load(Ordering::Relaxed) {
+            if let Some(sender) = self.read_started.lock().unwrap().take() {
+                let _ = sender.send((range.end - range.start) as usize);
+            }
+            futures::future::pending::<()>().await;
+        }
         self.inner.read(range).await
     }
 }
