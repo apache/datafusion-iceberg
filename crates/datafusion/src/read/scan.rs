@@ -15,17 +15,19 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use super::file_scan_task_provider::{FileScanTaskProvider, FileScanTaskProviderContext};
-use crate::to_datafusion_error;
+use crate::{from_datafusion_error, to_datafusion_error};
 
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Statistics, exec_err};
-use datafusion::datasource::source::DataSource;
+use datafusion::config::ConfigOptions;
+use datafusion::datasource::source::{DataSource, OpenArgs};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::projection::ProjectionExprs;
@@ -258,6 +260,22 @@ impl DataSource for IcebergDataSource {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        self.open_with_args(OpenArgs::new(partition, context))
+    }
+
+    fn create_sibling_state(
+        &self,
+        _config: &ConfigOptions,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.file_scan_task_provider.create_sibling_state()
+    }
+
+    fn open_with_args(&self, args: OpenArgs) -> Result<SendableRecordBatchStream> {
+        let OpenArgs {
+            partition,
+            context,
+            sibling_state,
+        } = args;
         if partition >= self.output_partitioning().partition_count() {
             return exec_err!("Invalid Iceberg scan partition {partition}");
         }
@@ -265,6 +283,7 @@ impl DataSource for IcebergDataSource {
             partition,
             FileScanTaskProviderContext {
                 task_context: &context,
+                sibling_state,
             },
         )?;
         let bytes_scanned = MetricBuilder::new(&self.metrics)
@@ -275,7 +294,7 @@ impl DataSource for IcebergDataSource {
         let result = self
             .reader
             .clone()
-            .read(tasks)
+            .read(tasks.map_err(from_datafusion_error).boxed())
             .map_err(to_datafusion_error)?;
         // Reader bytes include data and delete files, but not manifest discovery.
         let mut bytes_scanned = BytesScanned {
@@ -388,7 +407,7 @@ mod tests {
     use datafusion::common::Statistics;
     use datafusion::common::stats::Precision;
     use datafusion::datasource::source::DataSource;
-    use datafusion::prelude::SessionContext;
+    use datafusion::prelude::{SessionConfig, SessionContext};
     use iceberg::io::FileIO;
     use iceberg::spec::{
         FormatVersion, MAIN_BRANCH, NestedField, Operation, PartitionSpec, PrimitiveType,
@@ -465,7 +484,9 @@ mod tests {
             DataType::Int64,
             false,
         )]));
-        let context = SessionContext::new();
+        let context = SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(1),
+        );
         let provider = FileScanTaskProviderBuilder::new(
             context.task_ctx(),
             table.clone(),
