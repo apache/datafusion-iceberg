@@ -729,3 +729,39 @@ async fn rejects_partitioned_writes_without_partition_values()
 
     Ok(())
 }
+
+/// An invalid fanout property fails the insert at planning, before any file is
+/// written.
+#[tokio::test]
+async fn rejects_inserts_with_an_invalid_fanout_property() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let ident = TableIdent::from_strs(["default", "t"])?;
+    fixtures
+        .table(
+            ident.clone(),
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                        .into(),
+                ])
+                .build()?,
+        )
+        .property("write.datafusion.fanout.enabled", "yes")
+        .create()
+        .await?;
+    let provider = IcebergTableProvider::from_catalog(fixtures.catalog(), ident).await?;
+    let input = Arc::new(EmptyExec::new(provider.schema()));
+
+    let error = provider
+        .insert_into(&SessionContext::new().state(), input, InsertOp::Append)
+        .await
+        .unwrap_err();
+
+    insta::assert_snapshot!(error, @r"
+    IcebergError(DataInvalid)
+    caused by
+    Execution error: DataInvalid => Invalid value for write.datafusion.fanout.enabled: provided string was not `true` or `false`
+    ");
+
+    Ok(())
+}

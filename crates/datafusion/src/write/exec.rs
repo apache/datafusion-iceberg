@@ -83,7 +83,13 @@ impl IcebergWriteExec {
     /// `input`'s columns are matched to the table's by name. For a partitioned
     /// table, `input` must also carry the partition values that
     /// [`project_with_partition`](super::project_with_partition) adds;
-    /// otherwise this returns a plan error.
+    /// otherwise this returns a plan error, as it does for an invalid
+    /// `write.datafusion.fanout.enabled` table property.
+    ///
+    /// Without fanout, a partitioned table's input must be sorted by partition.
+    /// This node only requires that order: the physical optimizer's
+    /// `EnforceSorting` adds the sort, so a plan run without physical
+    /// optimization must sort its input itself.
     pub fn try_new(table: Table, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
         let required_ordering = Self::partition_ordering(&table, &input)?;
         let plan_properties =
@@ -105,13 +111,18 @@ impl IcebergWriteExec {
 
     /// The ordering `input` must have. Without fanout, a partitioned table is
     /// written by the clustered writer, which needs each task's rows sorted by
-    /// `_partition`. An invalid fanout property requires none; `execute`
-    /// reports it.
+    /// `_partition`.
     fn partition_ordering(
         table: &Table,
         input: &Arc<dyn ExecutionPlan>,
     ) -> Result<Option<OrderingRequirements>> {
         let metadata = table.metadata();
+        // `execute` reads the property again to pick the writer; reading it
+        // here reports an invalid value at planning.
+        let fanout = metadata
+            .table_properties()
+            .write_datafusion_fanout_enabled()
+            .map_err(to_datafusion_error)?;
         if metadata.default_partition_spec().is_unpartitioned() {
             return Ok(None);
         }
@@ -121,10 +132,7 @@ impl IcebergWriteExec {
                 table.identifier()
             )
         })?;
-        let fanout = metadata
-            .table_properties()
-            .write_datafusion_fanout_enabled();
-        Ok(matches!(fanout, Ok(false)).then(|| {
+        Ok((!fanout).then(|| {
             LexOrdering::from([PhysicalSortExpr::new_default(partition)]).into()
         }))
     }
