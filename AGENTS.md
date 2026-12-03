@@ -113,7 +113,7 @@ input
 
 ### Distributed execution (`codec/`, `proto` feature)
 
-`IcebergPhysicalCodec` is a `PhysicalExtensionCodec` that distributed engines (Ballista, datafusion-distributed) compose with their own. It encodes eager scans: their file groups as MessagePack, inside prost messages declared by hand in `codec/proto.rs`; never reuse or renumber a tag there. A lazy scan is refused: it lists its files when it runs and its partitions share that listing, so a process running one partition would read every file. `FileIOCodec` lets an engine replace how storage access is encoded. Each node records this crate's version, and decoding refuses a node from another version. Writes, commits and metadata tables aren't encoded yet; encoding them fails with an error that says so.
+`IcebergPhysicalCodec` is a `PhysicalExtensionCodec` that distributed engines such as Ballista compose with their own. It encodes eager scans: their file groups as MessagePack, inside prost messages declared by hand in `codec/proto.rs`. A lazy scan is refused: it lists its files when it runs and its partitions share that listing, so a process running one partition would read every file. `FileIOCodec` lets an engine replace how storage access is encoded. Reader settings aren't encoded: a decoded scan takes the decoding session's. Each node records this crate's version, and decoding refuses a node from another version, so the messages may change between versions. Writes, commits and metadata tables aren't encoded yet; encoding them fails with an error that says so.
 
 ### Errors
 

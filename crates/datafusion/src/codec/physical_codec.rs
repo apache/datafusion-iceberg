@@ -45,7 +45,7 @@ use crate::to_datafusion_error;
 use crate::write::{IcebergCommitSink, IcebergWriteExec};
 
 /// Written into every encoded node. Decoding refuses a node from another version,
-/// whose file scan tasks may have fields this one would silently drop.
+/// whose file scan tasks may have fields this version would silently drop.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A [`PhysicalExtensionCodec`] for Iceberg scans, so that a distributed engine
@@ -60,18 +60,20 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// that listing, so they must all run in one process.
 ///
 /// Encoding fails for any other node, so engines compose this codec with their
-/// own in a [`ComposedPhysicalExtensionCodec`]. Reader settings aren't encoded: a
-/// decoded scan takes them from the decoding session, as
-/// [`IcebergDataSource::builder`] does. Encoding and decoding must run the same
-/// version of this crate, since file scan tasks use iceberg-rust's serde format,
-/// which can change between revisions. Decoding fails for a node encoded by
-/// another version of this crate, but can't tell two iceberg-rust revisions apart
-/// under one version.
+/// own in a [`ComposedPhysicalExtensionCodec`].
+///
+/// Reader settings aren't encoded: a decoded scan takes them from the decoding
+/// session, as [`IcebergDataSource::builder`] does.
+///
+/// Encoding and decoding must run the same version of this crate, since file scan
+/// tasks use iceberg-rust's serde format, which can change between revisions.
+/// Decoding refuses a node encoded by another version of this crate, but can't
+/// tell two iceberg-rust revisions apart under one version.
 ///
 /// An encoded scan holds the table's storage credentials, unless a
 /// [`FileIOCodec`] leaves them out. For an encrypted table, it also holds the
-/// keys of the files it reads. Send encoded plans only over trusted, encrypted
-/// connections.
+/// decryption keys of the files it reads. Send encoded plans only over trusted,
+/// encrypted connections.
 ///
 /// [`ComposedPhysicalExtensionCodec`]: datafusion_proto::physical_plan::ComposedPhysicalExtensionCodec
 // TODO: encode writes, commits and metadata table scans.
@@ -91,29 +93,17 @@ impl IcebergPhysicalCodec {
     }
 
     /// Encodes storage access with `codec` instead of [`FileIO::serialize_all`].
+    /// Set the same codec where plans are encoded and where they are decoded.
     pub fn with_file_io_codec(mut self, codec: Arc<dyn FileIOCodec>) -> Self {
         self.file_io_codec = Some(codec);
         self
     }
 
     fn encode_scan(&self, source: &IcebergDataSource) -> Result<IcebergScan> {
-        let file_io = match &self.file_io_codec {
-            Some(codec) => {
-                let mut buf = Vec::new();
-                codec.try_encode(source.file_io(), &mut buf)?;
-                FileIo::Custom(buf)
-            }
-            None => FileIo::Serialized(
-                source
-                    .file_io()
-                    .serialize_all()
-                    .map_err(to_datafusion_error)?,
-            ),
-        };
         Ok(IcebergScan {
             schema: Some(source.schema().as_ref().try_into()?),
             fetch: source.fetch().map(|fetch| fetch as u64),
-            file_io: Some(file_io),
+            file_io: Some(self.encode_file_io(source.file_io())?),
             file_scan_tasks: encode_file_scan_tasks(source.file_scan_task_provider())?,
         })
     }
@@ -127,26 +117,8 @@ impl IcebergPhysicalCodec {
             return exec_err!("The encoded Iceberg scan has no schema");
         };
         let schema = SchemaRef::new(Schema::try_from(schema)?);
-        let file_io = match scan.file_io {
-            Some(FileIo::Serialized(buf)) => {
-                FileIO::deserialize_all(&buf).map_err(to_datafusion_error)?
-            }
-            Some(FileIo::Custom(buf)) => match &self.file_io_codec {
-                Some(codec) => codec.try_decode(&buf, ctx)?,
-                None => {
-                    return exec_err!(
-                        "The encoded Iceberg scan needs a FileIOCodec to decode its \
-                         storage access"
-                    );
-                }
-            },
-            None => return exec_err!("The encoded Iceberg scan has no storage access"),
-        };
-        let groups: Vec<Vec<FileScanTask>> = rmp_serde::from_slice(&scan.file_scan_tasks)
-            .map_err(|error| {
-                exec_datafusion_err!("Failed to decode Iceberg file scan tasks: {error}")
-            })?;
-        let provider = Arc::new(EagerFileScanTaskProvider::try_new(groups)?);
+        let file_io = self.decode_file_io(scan.file_io, ctx)?;
+        let provider = decode_file_scan_tasks(&scan.file_scan_tasks)?;
         let fetch = scan
             .fetch
             .map(usize::try_from)
@@ -160,10 +132,46 @@ impl IcebergPhysicalCodec {
             schema,
             file_io,
             reader,
-            provider,
+            Arc::new(provider),
         )
         .with_fetch(fetch)
         .build()
+    }
+
+    /// Encodes storage access with the [`FileIOCodec`] if there is one, or else
+    /// with [`FileIO::serialize_all`].
+    fn encode_file_io(&self, file_io: &FileIO) -> Result<FileIo> {
+        match &self.file_io_codec {
+            Some(codec) => {
+                let mut buf = Vec::new();
+                codec.try_encode(file_io, &mut buf)?;
+                Ok(FileIo::Custom(buf))
+            }
+            None => Ok(FileIo::Serialized(
+                file_io.serialize_all().map_err(to_datafusion_error)?,
+            )),
+        }
+    }
+
+    /// Rebuilds the storage access [`Self::encode_file_io`] wrote.
+    fn decode_file_io(
+        &self,
+        file_io: Option<FileIo>,
+        ctx: &TaskContext,
+    ) -> Result<FileIO> {
+        match file_io {
+            Some(FileIo::Serialized(buf)) => {
+                FileIO::deserialize_all(&buf).map_err(to_datafusion_error)
+            }
+            Some(FileIo::Custom(buf)) => match &self.file_io_codec {
+                Some(codec) => codec.try_decode(&buf, ctx),
+                None => exec_err!(
+                    "The encoded Iceberg scan needs a FileIOCodec to decode its storage \
+                     access"
+                ),
+            },
+            None => exec_err!("The encoded Iceberg scan has no storage access"),
+        }
     }
 }
 
@@ -185,6 +193,14 @@ fn encode_file_scan_tasks(provider: &dyn FileScanTaskProvider) -> Result<Vec<u8>
         );
     }
     not_impl_err!("Only Iceberg scans with eagerly planned files can be encoded")
+}
+
+/// Rebuilds the file groups [`encode_file_scan_tasks`] wrote.
+fn decode_file_scan_tasks(buf: &[u8]) -> Result<EagerFileScanTaskProvider> {
+    let groups: Vec<Vec<FileScanTask>> = rmp_serde::from_slice(buf).map_err(|error| {
+        exec_datafusion_err!("Failed to decode Iceberg file scan tasks: {error}")
+    })?;
+    EagerFileScanTaskProvider::try_new(groups)
 }
 
 impl PhysicalExtensionCodec for IcebergPhysicalCodec {
@@ -264,16 +280,16 @@ fn not_yet_encoded(node: &dyn ExecutionPlan) -> Option<&'static str> {
     None
 }
 
-/// Encodes the storage access of the scans an [`IcebergPhysicalCodec`] encodes,
-/// in place of [`FileIO::serialize_all`]. For example, a codec can leave storage
-/// credentials out and supply the decoding process's own.
+/// Encodes a scan's storage access for [`IcebergPhysicalCodec`], in place of
+/// [`FileIO::serialize_all`]. For example, a codec can leave credentials out of
+/// plans and supply the decoding process's own.
 pub trait FileIOCodec: Debug + Send + Sync {
-    /// Writes what [`Self::try_decode`] needs to rebuild `file_io` into `buf`.
+    /// Writes into `buf` what [`Self::try_decode`] needs to rebuild `file_io`.
     /// Runs where the plan is encoded.
     fn try_encode(&self, file_io: &FileIO, buf: &mut Vec<u8>) -> Result<()>;
 
-    /// Rebuilds storage access from what [`Self::try_encode`] wrote, in the
-    /// decoding process. `ctx` is the decoding session's, so the codec can supply
+    /// Rebuilds storage access from what [`Self::try_encode`] wrote. Runs where
+    /// the plan is decoded, with that session's `ctx`, so the codec can supply
     /// that process's credentials.
     fn try_decode(&self, buf: &[u8], ctx: &TaskContext) -> Result<FileIO>;
 }

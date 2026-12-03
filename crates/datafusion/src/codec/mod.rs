@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Encodes this crate's plan nodes, so that distributed engines can run them in
-//! other processes. Requires the `proto` feature.
+//! Encodes this crate's scans, so that distributed engines can run them in other
+//! processes. Requires the `proto` feature.
 
 mod physical_codec;
 mod proto;

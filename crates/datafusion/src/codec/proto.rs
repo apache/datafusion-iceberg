@@ -16,7 +16,8 @@
 // under the License.
 
 //! The protobuf messages [`IcebergPhysicalCodec`](super::IcebergPhysicalCodec)
-//! writes. Tags are part of the wire format: never reuse or renumber one.
+//! writes. They may change between versions of this crate, since decoding
+//! refuses a node encoded by another version.
 
 use datafusion_proto::protobuf::Schema;
 use prost::{Message, Oneof};
@@ -25,7 +26,8 @@ use prost::{Message, Oneof};
 pub(super) struct IcebergPlanNode {
     #[prost(oneof = "PlanNode", tags = "1")]
     pub(super) node: Option<PlanNode>,
-    /// The version of this crate that encoded the node, which must also decode it.
+    /// The version of this crate that encoded the node. Only the same version
+    /// decodes it.
     #[prost(string, tag = "2")]
     pub(super) version: String,
 }
@@ -42,11 +44,14 @@ pub(super) struct IcebergScan {
     /// The scan's projected output schema.
     #[prost(message, optional, tag = "1")]
     pub(super) schema: Option<Schema>,
+    /// The most rows each partition returns.
     #[prost(uint64, optional, tag = "2")]
     pub(super) fetch: Option<u64>,
+    /// How to rebuild the scan's storage access.
     #[prost(oneof = "FileIo", tags = "3, 4")]
     pub(super) file_io: Option<FileIo>,
-    /// The groups of an `EagerFileScanTaskProvider`, as MessagePack.
+    /// The file groups of an `EagerFileScanTaskProvider`, one per partition, as
+    /// MessagePack.
     #[prost(bytes = "vec", tag = "5")]
     pub(super) file_scan_tasks: Vec<u8>,
 }

@@ -73,7 +73,7 @@ async fn a_decoded_plan_matches_the_original() -> Result<()> {
             FilterExec: pickup_date@0 >= 2024-01-10
               DataSourceExec: format=iceberg, projection=[pickup_date], provider=eager, planned_files=5, predicates=[pickup_date >= 2024-01-10]
     ");
-    // Neither shows the schema's field ids or the tasks within each group.
+    // The display shows neither the schema's field ids nor the tasks in each group.
     let (source, decoded_source) = (scan(&plan), scan(&decoded));
     assert_eq!(decoded_source.schema(), source.schema());
     assert_eq!(file_groups(decoded_source), file_groups(source));
@@ -194,7 +194,7 @@ async fn a_decoded_scan_reads_with_the_decoding_sessions_settings() -> Result<()
     let plan = harness.physical_plan("SELECT id FROM items").await?;
     let codec = IcebergPhysicalCodec::new(Runtime::current());
 
-    // Reader settings aren't encoded, so the planning session's batch size is lost.
+    // Reader settings aren't encoded: the worker's batch size applies, not the planner's.
     let worker = SessionContext::new_with_config(SessionConfig::new().with_batch_size(3))
         .task_ctx();
     let decoded = round_trip(&plan, &codec, &worker)?;
@@ -303,7 +303,7 @@ async fn a_file_io_codec_supplies_storage_access_when_decoding() -> Result<()> {
     Ok(())
 }
 
-/// Planning sessions for these tests list a table's files while planning, into
+/// A harness over `table` whose sessions list its files while planning, into
 /// `target_partitions` groups.
 async fn eager_harness(
     table: FixtureTable,
