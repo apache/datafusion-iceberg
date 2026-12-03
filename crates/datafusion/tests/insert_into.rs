@@ -797,28 +797,36 @@ async fn reuses_aggregate_distribution_for_a_mixed_partition_spec()
 }
 
 #[tokio::test]
-async fn rejects_invalid_and_unsupported_distribution_modes() -> Result<(), Box<dyn Error>>
-{
-    for (mode, message) in [
-        ("hsah", "Invalid Iceberg write.distribution-mode 'hsah'"),
-        (
-            "range",
-            "Iceberg write.distribution-mode=range is not supported",
-        ),
-    ] {
-        let fixtures = FixtureCatalog::try_new().await?;
-        let harness = insert_harness(
-            &fixtures,
-            [("cat", Transform::Identity)],
-            &[("write.distribution-mode", mode)],
-        )
-        .await?;
-        let err = harness
-            .physical_plan("INSERT INTO iceberg.default.t VALUES (1, 1)")
-            .await
-            .unwrap_err();
-        assert!(err.to_string().contains(message), "{err}");
-    }
+async fn rejects_unknown_distribution_mode() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = insert_harness(
+        &fixtures,
+        [("cat", Transform::Identity)],
+        &[("write.distribution-mode", "hsah")],
+    )
+    .await?;
+    let error = harness
+        .physical_plan("INSERT INTO iceberg.default.t VALUES (1, 1)")
+        .await
+        .unwrap_err();
+    insta::assert_snapshot!(error, @"Error during planning: Invalid Iceberg write.distribution-mode 'hsah', expected 'none' or 'hash'");
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejects_range_distribution_mode() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = insert_harness(
+        &fixtures,
+        [("cat", Transform::Identity)],
+        &[("write.distribution-mode", "range")],
+    )
+    .await?;
+    let error = harness
+        .physical_plan("INSERT INTO iceberg.default.t VALUES (1, 1)")
+        .await
+        .unwrap_err();
+    insta::assert_snapshot!(error, @"This feature is not implemented: Iceberg write.distribution-mode=range is not supported");
     Ok(())
 }
 
@@ -830,8 +838,15 @@ async fn hash_mode_preserves_unpartitioned_inputs() -> Result<(), Box<dyn Error>
     let (plan, _) = harness
         .query("INSERT INTO iceberg.default.t VALUES (1, 11) UNION ALL VALUES (2, 21)")
         .await?;
-    assert!(plan.contains("UnionExec"), "{plan}");
-    assert!(!plan.contains("RepartitionExec"), "{plan}");
+    insta::assert_snapshot!(plan, @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
+      CoalescePartitionsExec
+        IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+          ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
+            UnionExec
+              DataSourceExec: partitions=1, partition_sizes=[1]
+              DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
     Ok(())
 }
 
