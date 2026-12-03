@@ -101,6 +101,7 @@ When adding state to `IcebergDataSource`, encode it in `IcebergPhysicalCodec` (`
 ```
 input
  → project_with_partition  partitioned tables only: appends a `_partition` struct column computed by `PartitionExpr`; `IcebergWriteExec::try_new` rejects a partitioned write without it
+ → (optimizer) repartition by `_partition` when a partitioned table opts in with `write.distribution-mode=hash`
  → (optimizer) sort        on `_partition` in each write task: IcebergWriteExec requires it for partitioned tables when table property `write.datafusion.fanout.enabled` is false (default: true)
  → IcebergWriteExec        per partition: `TaskWriter` writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
  → CoalescePartitionsExec
