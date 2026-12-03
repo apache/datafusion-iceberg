@@ -176,10 +176,10 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     assert!(Arc::ptr_eq(commit.catalog(), &client));
     let write = find_node::<IcebergWriteExec>(&insert).expect("a write below the commit");
     assert_eq!(write.table().identifier(), &ident);
-    let rebuilt_write: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriteExec::new(
+    let rebuilt_write: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriteExec::try_new(
         write.table().clone(),
         write.children()[0].clone(),
-    ));
+    )?);
     let rebuilt_commit = IcebergCommitExec::new(
         commit.table().clone(),
         commit.catalog().clone(),
