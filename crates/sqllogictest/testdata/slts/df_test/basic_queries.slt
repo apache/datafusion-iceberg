@@ -54,6 +54,14 @@ physical_plan
 01)CoalescePartitionsExec: fetch=3
 02)--DataSourceExec: format=iceberg, projection=[id, name, score, category], provider=lazy, fetch=3
 
+# Test a limit pushed down to the scan. COUNT(DISTINCT) needs the rows, so
+# statistics can't answer it, and its result doesn't depend on which rows the
+# limit keeps
+query I
+SELECT COUNT(DISTINCT id) FROM (SELECT id FROM default.default.query_test_table LIMIT 3)
+----
+3
+
 # Test SELECT * with ORDER BY and LIMIT
 query ITRT
 SELECT * FROM default.default.query_test_table ORDER BY id LIMIT 3
