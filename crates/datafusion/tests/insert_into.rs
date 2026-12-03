@@ -22,14 +22,16 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::sync::Arc;
 
-use datafusion::arrow::array::{Array, UInt64Array};
+use datafusion::arrow::array::{
+    Array, ArrayRef, Int32Array, RecordBatch, StringArray, UInt64Array,
+};
 use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::datasource::TableProvider;
+use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::{collect, displayable, empty::EmptyExec};
 use iceberg::TableIdent;
 use iceberg::spec::{
     Literal, NestedField, PrimitiveType, Schema, Struct, StructType, Transform, Type,
@@ -595,7 +597,7 @@ async fn sorts_partitioned_writes_by_partition_without_fanout()
     let (plan, rows) = insert(Some(Transform::Identity), false, ROWS).await?;
 
     insta::assert_snapshot!(plan, @r#"
-    IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
         SortExec: expr=[_partition@2 ASC], preserve_partitioning=[false]
           ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
@@ -627,7 +629,7 @@ async fn sorts_each_input_partition_without_fanout() -> Result<(), Box<dyn Error
     .await?;
 
     insta::assert_snapshot!(plan, @r#"
-    IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
           SortExec: expr=[_partition@2 ASC], preserve_partitioning=[true]
@@ -656,7 +658,7 @@ async fn writes_partitioned_tables_unsorted_with_fanout() -> Result<(), Box<dyn 
     let (plan, rows) = insert(Some(Transform::Identity), true, ROWS).await?;
 
     insta::assert_snapshot!(plan, @r#"
-    IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
         ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
           DataSourceExec: partitions=1, partition_sizes=[1]
@@ -683,7 +685,7 @@ async fn inserts_into_an_unpartitioned_table_without_fanout() -> Result<(), Box<
     let (plan, rows) = insert(None, false, ROWS).await?;
 
     insta::assert_snapshot!(plan, @r#"
-    IcebergCommitExec: table=default.t, schema=[1: id: required int, 2: cat: required int]
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
         ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
           DataSourceExec: partitions=1, partition_sizes=[1]
@@ -761,6 +763,94 @@ async fn rejects_inserts_with_an_invalid_fanout_property() -> Result<(), Box<dyn
     IcebergError(DataInvalid)
     caused by
     Execution error: DataInvalid => Invalid value for write.datafusion.fanout.enabled: provided string was not `true` or `false`
+    ");
+
+    Ok(())
+}
+
+/// The files that each partition of a multi-partition source writes are
+/// gathered into one commit.
+#[tokio::test]
+async fn test_insert_into_partitioned_source() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let table = fixtures
+        .table(
+            TableIdent::from_strs(["test_partitioned_source", "my_table"])?,
+            Schema::builder()
+                .with_fields(vec![
+                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                        .into(),
+                    NestedField::required(
+                        2,
+                        "name",
+                        Type::Primitive(PrimitiveType::String),
+                    )
+                    .into(),
+                ])
+                .build()?,
+        )
+        .create()
+        .await?;
+    // Pinned, so that the plan doesn't depend on the machine's core count.
+    let ctx =
+        SessionContext::new_with_config(SessionConfig::new().with_target_partitions(8));
+    ctx.register_catalog(
+        "catalog",
+        Arc::new(
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?,
+        ),
+    );
+
+    // A source of three partitions, one row each.
+    let schema = table.schema()?;
+    let partitions = (1..=3)
+        .map(|id| {
+            Ok(vec![RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int32Array::from(vec![id])) as ArrayRef,
+                    Arc::new(StringArray::from(vec![format!("name{id}")])),
+                ],
+            )?])
+        })
+        .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+    ctx.register_table("source", Arc::new(MemTable::try_new(schema, partitions)?))?;
+
+    let plan = ctx
+        .sql("INSERT INTO catalog.test_partitioned_source.my_table SELECT * FROM source")
+        .await?
+        .create_physical_plan()
+        .await?;
+    insta::assert_snapshot!(displayable(plan.as_ref()).indent(false), @r"
+    DataSinkExec: sink=IcebergCommitSink(table=test_partitioned_source.my_table)
+      CoalescePartitionsExec
+        IcebergWriteExec: table=test_partitioned_source.my_table
+          DataSourceExec: partitions=3, partition_sizes=[1, 1, 1]
+    ");
+
+    let batches = collect(plan, ctx.task_ctx()).await?;
+    insta::assert_snapshot!(pretty_format_batches(&batches)?, @r"
+    +-------+
+    | count |
+    +-------+
+    | 3     |
+    +-------+
+    ");
+    let batches = ctx
+        .sql("SELECT * FROM catalog.test_partitioned_source.my_table ORDER BY id")
+        .await?
+        .collect()
+        .await?;
+    insta::assert_snapshot!(pretty_format_batches(&batches)?, @r"
+    +----+-------+
+    | id | name  |
+    +----+-------+
+    | 1  | name1 |
+    | 2  | name2 |
+    | 3  | name3 |
+    +----+-------+
     ");
 
     Ok(())

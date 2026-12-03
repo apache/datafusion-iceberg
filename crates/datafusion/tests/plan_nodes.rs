@@ -30,6 +30,7 @@ use datafusion::arrow::compute::{
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::TableProvider;
+use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::context::SessionContext;
 use datafusion::physical_plan::ExecutionPlan;
@@ -43,7 +44,7 @@ use iceberg_datafusion::metadata::{
 use iceberg_datafusion::read::{
     FileScanTaskProviderBuilder, IcebergDataSource, LazyFileScanTaskProvider,
 };
-use iceberg_datafusion::write::{IcebergCommitExec, IcebergWriteExec};
+use iceberg_datafusion::write::{IcebergCommitSink, IcebergWriteExec};
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergTableProvider, IcebergTableSource,
 };
@@ -170,7 +171,8 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
         .create_physical_plan()
         .await?;
     let commit = insert
-        .downcast_ref::<IcebergCommitExec>()
+        .downcast_ref::<DataSinkExec>()
+        .and_then(|exec| exec.sink().downcast_ref::<IcebergCommitSink>())
         .expect("the insert plan is rooted at a commit");
     assert_eq!(commit.table().identifier(), &ident);
     assert!(Arc::ptr_eq(commit.catalog(), &client));
@@ -180,10 +182,13 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
         write.table().clone(),
         write.children()[0].clone(),
     )?);
-    let rebuilt_commit = IcebergCommitExec::new(
-        commit.table().clone(),
-        commit.catalog().clone(),
+    let rebuilt_commit = DataSinkExec::new(
         Arc::new(CoalescePartitionsExec::new(rebuilt_write)),
+        Arc::new(IcebergCommitSink::new(
+            commit.table().clone(),
+            commit.catalog().clone(),
+        )),
+        None,
     );
     insta::assert_snapshot!(&run(&rebuilt_commit, &ctx).await?, @r#"
         +-------+
