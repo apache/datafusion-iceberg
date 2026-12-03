@@ -98,14 +98,15 @@ The base table provider reports every filter as `Inexact`, so DataFusion re-appl
 ```
 input
  → project_with_partition  partitioned tables only: appends a `_partition` struct column computed by `PartitionExpr`; `IcebergWriteExec::try_new` rejects a partitioned write without it
- → (optimizer) repartition by `_partition` when a partitioned table opts in with `write.distribution-mode=hash`
- → (optimizer) sort        on `_partition` in each write task: IcebergWriteExec requires it for partitioned tables when table property `write.datafusion.fanout.enabled` is false (default: true)
+ → (optimizer) repartition by partition keys when a partitioned table opts in with `write.distribution-mode=hash`
+ → (optimizer) sort        on the same keys in each write task: IcebergWriteExec requires it for partitioned tables when table property `write.datafusion.fanout.enabled` is false (default: true)
  → IcebergWriteExec        per partition: `TaskWriter` writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
  → CoalescePartitionsExec
  → DataSinkExec            single partition, with an `IcebergCommitSink`: one `fast_append` transaction; outputs a `count` row
 ```
 
 - **`TaskWriter`** picks one of three writers: `UnpartitionedWriter`; `FanoutWriter` (accepts unsorted input, keeps many files open); or `ClusteredWriter` (requires sorted input, which is why `IcebergWriteExec` requires a sort without fanout).
+- **Partition keys** use top-level identity source columns so DataFusion can reuse an existing distribution or sort. For transformed or nested fields, the keys also include the projected `_partition` tuple.
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
 - **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.

@@ -25,7 +25,8 @@ use datafusion::arrow::datatypes::{
     DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use datafusion::common::{
-    internal_err, not_impl_err, plan_datafusion_err, tree_node::TreeNodeRecursion,
+    internal_err, not_impl_err, plan_datafusion_err, plan_err,
+    tree_node::TreeNodeRecursion,
 };
 use datafusion::error::DataFusionError;
 use datafusion::error::Result;
@@ -44,7 +45,8 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 use iceberg::arrow::{FieldMatchMode, PROJECTED_PARTITION_VALUE_COLUMN};
 use iceberg::spec::{
-    DataFile, DataFileFormat, FormatVersion, StructType, write_data_files_to_avro,
+    DataFile, DataFileFormat, FormatVersion, StructType, Transform,
+    write_data_files_to_avro,
 };
 use iceberg::table::Table;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -59,6 +61,28 @@ use super::task_writer::TaskWriter;
 use crate::to_datafusion_error;
 
 pub(crate) const DATA_FILES_COL_NAME: &str = "data_files";
+
+enum WriteDistributionMode {
+    None,
+    Hash,
+}
+
+impl FromStr for WriteDistributionMode {
+    type Err = DataFusionError;
+
+    fn from_str(value: &str) -> Result<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "hash" => Ok(Self::Hash),
+            "range" => {
+                not_impl_err!("Iceberg write.distribution-mode=range is not supported")
+            }
+            _ => plan_err!(
+                "Invalid Iceberg write.distribution-mode '{value}', expected 'none' or 'hash'"
+            ),
+        }
+    }
+}
 
 /// An execution plan node that writes data to an Iceberg table.
 ///
@@ -85,7 +109,8 @@ impl IcebergWriteExec {
     /// table, `input` must also carry the partition values that
     /// [`project_with_partition`](super::project_with_partition) adds;
     /// otherwise this returns a plan error, as it does for an invalid
-    /// `write.datafusion.fanout.enabled` table property.
+    /// `write.datafusion.fanout.enabled` table property. Unsupported or invalid
+    /// `write.distribution-mode` values also fail during planning.
     ///
     /// On a partitioned table, `write.distribution-mode=hash` asks the physical
     /// optimizer to group each Iceberg partition's rows in one write task.
@@ -125,27 +150,45 @@ impl IcebergWriteExec {
             .table_properties()
             .write_datafusion_fanout_enabled()
             .map_err(to_datafusion_error)?;
-        if metadata.default_partition_spec().is_unpartitioned() {
+        let mode = metadata
+            .properties()
+            .get("write.distribution-mode")
+            .map_or(Ok(WriteDistributionMode::None), |mode| mode.parse())?;
+        let spec = metadata.default_partition_spec();
+        if spec.is_unpartitioned() {
             return Ok((Distribution::UnspecifiedDistribution, None));
         }
-        let partition = col(PROJECTED_PARTITION_VALUE_COLUMN, &input.schema()).map_err(|_| {
+        let input_schema = input.schema();
+        let partition = col(PROJECTED_PARTITION_VALUE_COLUMN, &input_schema).map_err(|_| {
             plan_datafusion_err!(
                 "Writing partitioned table {} requires a '{PROJECTED_PARTITION_VALUE_COLUMN}' column; add it with project_with_partition",
                 table.identifier()
             )
         })?;
-        let distribution = if metadata
-            .properties()
-            .get("write.distribution-mode")
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("hash"))
-        {
-            Distribution::KeyPartitioned(vec![Arc::clone(&partition)])
+        // An identity field is its source column, so DataFusion can reuse an
+        // existing hash exchange or local ordering on that column. Transforms
+        // and nested sources are represented by the projected Iceberg tuple.
+        let sources = metadata.current_schema().as_struct();
+        let mut keys: Vec<_> = spec
+            .fields()
+            .iter()
+            .filter(|field| field.transform == Transform::Identity)
+            .filter_map(|field| sources.field_by_id(field.source_id))
+            .filter_map(|source| col(&source.name, &input_schema).ok())
+            .collect();
+        if keys.len() < spec.fields().len() {
+            keys.push(partition);
+        }
+        let ordering = if fanout {
+            None
         } else {
-            Distribution::UnspecifiedDistribution
+            LexOrdering::new(keys.iter().cloned().map(PhysicalSortExpr::new_default))
+                .map(Into::into)
         };
-        let ordering = (!fanout).then(|| {
-            LexOrdering::from([PhysicalSortExpr::new_default(partition)]).into()
-        });
+        let distribution = match mode {
+            WriteDistributionMode::None => Distribution::UnspecifiedDistribution,
+            WriteDistributionMode::Hash => Distribution::KeyPartitioned(keys),
+        };
         Ok((distribution, ordering))
     }
 
