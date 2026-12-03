@@ -18,4 +18,6 @@
 mod provider;
 mod schema;
 
-pub use provider::IcebergCatalogProvider;
+pub use provider::{
+    IcebergCatalogProvider, IcebergCatalogProviderBuilder, IcebergStaticCatalogBuilder,
+};

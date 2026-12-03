@@ -351,7 +351,7 @@ mod tests {
     use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation, TableIdent};
 
     use super::*;
-    use crate::table_provider::IcebergCatalogTableProvider;
+    use crate::table_provider::IcebergTableProvider;
 
     // A mock execution plan that returns record batches with serialized data files
     #[derive(Debug)]
@@ -863,10 +863,9 @@ mod tests {
             Arc::new(MemTable::try_new(Arc::clone(&arrow_schema), partitions)?);
         ctx.register_table("source_table", source_table)?;
 
-        let iceberg_table_provider = IcebergCatalogTableProvider::try_new(
+        let iceberg_table_provider = IcebergTableProvider::from_catalog(
             catalog.clone(),
-            namespace.clone(),
-            table_name.to_string(),
+            TableIdent::new(namespace, table_name.to_string()),
         )
         .await?;
         ctx.register_table("iceberg_table", Arc::new(iceberg_table_provider))?;

@@ -28,6 +28,6 @@ pub mod metadata;
 pub mod read;
 pub mod table_provider;
 pub use table_provider::{
-    IcebergCatalogTableProvider, IcebergStaticTableProvider, IcebergTableProviderFactory,
+    IcebergTableProvider, IcebergTableProviderFactory, IcebergTableSource,
 };
 pub mod write;

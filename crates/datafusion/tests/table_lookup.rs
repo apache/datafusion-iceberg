@@ -55,7 +55,9 @@ mod tests {
     impl Session {
         async fn new(fixtures: &FixtureCatalog) -> Result<Self> {
             let ctx = SessionContext::new();
-            let provider = IcebergCatalogProvider::try_new(fixtures.catalog()).await?;
+            let provider = IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?;
             ctx.register_catalog("c", Arc::new(provider));
             Ok(Self { ctx })
         }

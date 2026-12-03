@@ -110,7 +110,11 @@ impl IcebergCatalogList {
 
         Ok((
             name.to_string(),
-            Arc::new(IcebergCatalogProvider::try_new(catalog).await?),
+            Arc::new(
+                IcebergCatalogProvider::catalog_builder(catalog)
+                    .build()
+                    .await?,
+            ),
         ))
     }
 }
