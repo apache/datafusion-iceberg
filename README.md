@@ -78,14 +78,6 @@ it does not create one. For catalog-backed access and inserts, register an
 [catalog provider](crates/datafusion/tests/catalog_provider.rs) and
 [insert](crates/datafusion/tests/insert_into.rs) tests for examples.
 
-On a partitioned table, set the Iceberg table property `write.distribution-mode`
-to `hash` to group rows with the same transformed partition values in one write
-task. This can reduce small files when several input tasks contain the same key.
-All rows for a hot key then share one writer. An unset property or explicit
-`none` keeps the input distribution, as does `hash` on an unpartitioned table.
-Values are case-insensitive. An unsupported `range` or an unknown value fails
-the insert during planning.
-
 ## Register an Iceberg catalog
 
 Pass a REST client, an in-memory catalog, or a caching wrapper to
@@ -105,6 +97,18 @@ let archive = IcebergCatalogProvider::static_builder()
 The workspace uses a pinned `iceberg-rust` Git revision. Applications that
 also depend on Iceberg crates should use the same revision shown in
 [`Cargo.toml`](Cargo.toml) so Cargo uses one Iceberg crate source.
+
+## Write distribution
+
+Set the Iceberg table property `write.distribution-mode=hash` to send all rows
+for each Iceberg partition to one write task per insert. This can reduce small
+files when input tasks share a partition key. A hot key can limit write
+parallelism because all its rows go to the same task.
+
+The default is `none`, which accepts the input distribution. On unpartitioned
+tables, `hash` also accepts the input distribution. Mode names are
+case-insensitive. Inserts fail during planning for `range` (currently
+unsupported) and for unknown modes.
 
 ## Development
 

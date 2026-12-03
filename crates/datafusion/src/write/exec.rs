@@ -84,13 +84,9 @@ impl FromStr for WriteDistributionMode {
     }
 }
 
-/// An execution plan node that writes data to an Iceberg table.
-///
-/// This execution plan takes input data from a child execution plan and writes it to an Iceberg table.
-/// It handles the creation of data files in the appropriate format and returns information about the written files as its output.
-///
-/// The output of this execution plan is a record batch containing a single column with serialized
-/// data file information that can be used for committing the write operation to the table.
+/// Writes Iceberg data files in parallel, one task per input partition.
+/// Each task emits Avro-encoded file descriptors for
+/// [`IcebergCommitSink`](super::IcebergCommitSink) in the `data_files` column.
 #[derive(Debug)]
 pub struct IcebergWriteExec {
     table: Table,
@@ -102,22 +98,25 @@ pub struct IcebergWriteExec {
 }
 
 impl IcebergWriteExec {
-    /// Writes the rows of `input` to new data files of `table`, without
-    /// committing them; see [`IcebergCommitSink`](super::IcebergCommitSink).
+    /// Builds a writer for the rows of `input` using the partition spec and
+    /// write properties of `table`.
     ///
-    /// `input`'s columns are matched to the table's by name. For a partitioned
-    /// table, `input` must also carry the partition values that
-    /// [`project_with_partition`](super::project_with_partition) adds;
-    /// otherwise this returns a plan error, as it does for an invalid
-    /// `write.datafusion.fanout.enabled` table property. Unsupported or invalid
-    /// `write.distribution-mode` values also fail during planning.
+    /// Input columns are matched by name. Partitioned tables also need the
+    /// `_partition` column added by [`project_with_partition`](super::project_with_partition).
+    /// On these tables, `write.distribution-mode=hash` requires all rows for
+    /// each Iceberg partition to reach one write task. Disabling fanout requires
+    /// each task's input to be sorted by partition key.
     ///
-    /// On a partitioned table, `write.distribution-mode=hash` asks the physical
-    /// optimizer to group each Iceberg partition's rows in one write task.
-    /// Without fanout, a partitioned table's input must also be sorted by partition.
-    /// DataFusion's physical optimizer enforces these input requirements.
-    /// Callers executing a plan directly must provide the distribution and
-    /// local ordering themselves.
+    /// DataFusion's physical optimizer enforces these requirements. For direct
+    /// execution, the caller must supply an input that already satisfies them.
+    /// A plan codec can rebuild the writer from the planned table and optimized child.
+    ///
+    /// # Errors
+    ///
+    /// Planning fails if a partitioned input lacks `_partition` or a write
+    /// property has an invalid value. `write.datafusion.fanout.enabled` accepts
+    /// `true` and `false`. `write.distribution-mode` accepts `none` and `hash`
+    /// (case-insensitive).
     pub fn try_new(table: Table, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
         let (required_distribution, required_ordering) =
             Self::partition_requirements(&table, &input)?;
