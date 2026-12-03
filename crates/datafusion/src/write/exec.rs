@@ -215,7 +215,8 @@ impl ExecutionPlan for IcebergWriteExec {
         "IcebergWriteExec"
     }
 
-    /// Each input partition gets its own writer. Adding partitions can create small files.
+    /// The writer currently accepts its input's partitioning.
+    /// Partition-aware write distribution is tracked in #23.
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
     }
