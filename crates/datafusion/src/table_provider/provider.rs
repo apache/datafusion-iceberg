@@ -15,14 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::utils::project_schema;
-use datafusion::common::{config_datafusion_err, exec_datafusion_err, not_impl_err};
+use datafusion::common::{exec_datafusion_err, not_impl_err};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
@@ -40,7 +39,6 @@ use crate::to_datafusion_error;
 use crate::write::commit::IcebergCommitSink;
 use crate::write::exec::IcebergWriteExec;
 use crate::write::project::project_with_partition;
-use crate::write::repartition::repartition;
 
 /// A DataFusion provider for an Iceberg base table. The source determines how
 /// to resolve a scan and whether the table can accept an append.
@@ -187,7 +185,7 @@ impl TableProvider for IcebergTableProvider {
 
     async fn insert_into(
         &self,
-        state: &dyn Session,
+        _state: &dyn Session,
         input: Arc<dyn ExecutionPlan>,
         insert_op: InsertOp,
     ) -> Result<Arc<dyn ExecutionPlan>> {
@@ -209,28 +207,8 @@ impl TableProvider for IcebergTableProvider {
             .await
             .map_err(to_datafusion_error)?;
 
-        let partition_spec = table.metadata().default_partition_spec();
-
-        // Step 1: Project partition values for partitioned tables
-        let plan_with_partition = if !partition_spec.is_unpartitioned() {
-            project_with_partition(input, &table)?
-        } else {
-            input
-        };
-
-        // Step 2: Repartition for parallel processing
-        let target_partitions = NonZeroUsize::new(state.config().target_partitions())
-            .ok_or_else(|| {
-                config_datafusion_err!("target_partitions must be greater than 0")
-            })?;
-
-        let repartitioned_plan =
-            repartition(plan_with_partition, table.metadata_ref(), target_partitions)?;
-
-        let write_plan = Arc::new(IcebergWriteExec::try_new(
-            table.clone(),
-            repartitioned_plan,
-        )?);
+        let input = project_with_partition(input, &table)?;
+        let write_plan = Arc::new(IcebergWriteExec::try_new(table.clone(), input)?);
 
         // Merge the outputs of write_plan into one so we can commit all files together
         let coalesce_partitions = Arc::new(CoalescePartitionsExec::new(write_plan));

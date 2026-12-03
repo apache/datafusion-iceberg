@@ -98,14 +98,15 @@ The base table provider reports every filter as `Inexact`, so DataFusion re-appl
 ```
 input
  → project_with_partition  partitioned tables only: appends a `_partition` struct column computed by `PartitionExpr`; `IcebergWriteExec::try_new` rejects a partitioned write without it
- → repartition             hash on `_partition` for identity/bucket transforms, otherwise round-robin; uses session target_partitions. Currently removed by the optimizer, since IcebergWriteExec doesn't require it
- → (optimizer) sort        on `_partition` in each write task: IcebergWriteExec requires it for partitioned tables when table property `write.datafusion.fanout.enabled` is false (default: true)
+ → (optimizer) hash exchange for `write.distribution-mode=hash` on partitioned tables, if the input needs repartitioning
+ → (optimizer) local sort    for `write.datafusion.fanout.enabled=false` on partitioned tables, if the input needs sorting
  → IcebergWriteExec        per partition: `TaskWriter` writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
  → CoalescePartitionsExec
  → DataSinkExec            single partition, with an `IcebergCommitSink`: one `fast_append` transaction; outputs a `count` row
 ```
 
-- **`TaskWriter`** picks one of three writers: `UnpartitionedWriter`; `FanoutWriter` (accepts unsorted input, keeps many files open); or `ClusteredWriter` (requires sorted input, which is why `IcebergWriteExec` requires a sort without fanout).
+- **`TaskWriter`** uses `UnpartitionedWriter` for unpartitioned tables. Partitioned tables default to `FanoutWriter`, which accepts unsorted rows and keeps multiple files open. Disabling fanout selects `ClusteredWriter`, which writes one partition at a time.
+- **Partition keys** for distribution and sorting are the top-level identity source columns, plus `_partition` if any field is nested or has a non-identity transform.
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
 - **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.
