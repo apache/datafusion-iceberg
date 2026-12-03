@@ -215,7 +215,7 @@ impl ExecutionPlan for IcebergWriteExec {
         "IcebergWriteExec"
     }
 
-    /// Prevents the introduction of additional `RepartitionExec` and processing input in parallel.
+    /// Each input partition gets its own writer. Adding partitions can create small files.
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
     }
