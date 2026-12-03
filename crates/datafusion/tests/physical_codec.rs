@@ -22,11 +22,11 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::common::Result;
+use datafusion::common::{Result, exec_err};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::bytes::{
     physical_plan_from_bytes_with_extension_codec,
     physical_plan_to_bytes_with_extension_codec,
@@ -50,22 +50,7 @@ use iceberg_datafusion_test_tools::{
 
 #[tokio::test]
 async fn a_decoded_plan_matches_the_original() -> Result<()> {
-    let harness = IcebergTestHarness::builder()
-        .with_iceberg_table_factory(IcebergTableProviderFactory::new())
-        .with_table(create_taxi_table().await?)
-        .with_session_extension(|mut state| {
-            state
-                .config()
-                .get_or_insert_default()
-                .options_mut()
-                .extensions
-                .insert(IcebergDataFusionConfig::default());
-            state
-        })
-        .with_config_option("datafusion.execution.target_partitions", 3)
-        .with_config_option("iceberg.execution.eager_file_planning", true)
-        .build()
-        .await?;
+    let harness = eager_harness(create_taxi_table().await?, 3).await?;
     let plan = harness
         .physical_plan(
             "SELECT pickup_date, COUNT(*) AS trips FROM taxi \
@@ -76,8 +61,7 @@ async fn a_decoded_plan_matches_the_original() -> Result<()> {
 
     // The decoding session knows nothing of the table.
     let worker = SessionContext::new().task_ctx();
-    let bytes = physical_plan_to_bytes_with_extension_codec(Arc::clone(&plan), &codec)?;
-    let decoded = physical_plan_from_bytes_with_extension_codec(&bytes, &worker, &codec)?;
+    let decoded = round_trip(&plan, &codec, &worker)?;
 
     let display = displayable(decoded.as_ref()).indent(true).to_string();
     assert_eq!(display, displayable(plan.as_ref()).indent(true).to_string());
@@ -98,35 +82,18 @@ async fn a_decoded_plan_matches_the_original() -> Result<()> {
 
 #[tokio::test]
 async fn each_partition_runs_alone_in_its_own_session() -> Result<()> {
-    let harness = IcebergTestHarness::builder()
-        .with_iceberg_table_factory(IcebergTableProviderFactory::new())
-        .with_table(create_taxi_table().await?)
-        .with_session_extension(|mut state| {
-            state
-                .config()
-                .get_or_insert_default()
-                .options_mut()
-                .extensions
-                .insert(IcebergDataFusionConfig::default());
-            state
-        })
-        .with_config_option("datafusion.execution.target_partitions", 3)
-        .with_config_option("iceberg.execution.eager_file_planning", true)
-        .build()
-        .await?;
+    let harness = eager_harness(create_taxi_table().await?, 3).await?;
     let plan = harness
         .physical_plan("SELECT pickup_date FROM taxi")
         .await?;
     let codec = IcebergPhysicalCodec::new(Runtime::current());
-    let bytes = physical_plan_to_bytes_with_extension_codec(plan, &codec)?;
 
     // As on a distributed engine's workers, each partition is decoded and run
     // in a session of its own, and reads only its own files.
     let mut partitions = Vec::new();
     for partition in 0..3 {
         let worker = SessionContext::new().task_ctx();
-        let decoded =
-            physical_plan_from_bytes_with_extension_codec(&bytes, &worker, &codec)?;
+        let decoded = round_trip(&plan, &codec, &worker)?;
         let batches: Vec<_> = decoded.execute(partition, worker)?.try_collect().await?;
         partitions.push(format!("{partition}: {}", trips_per_day(&batches)?));
     }
@@ -140,32 +107,40 @@ async fn each_partition_runs_alone_in_its_own_session() -> Result<()> {
 }
 
 #[tokio::test]
-async fn a_scan_keeps_its_fetch_after_a_round_trip() -> Result<()> {
-    let harness = IcebergTestHarness::builder()
-        .with_iceberg_table_factory(IcebergTableProviderFactory::new())
-        .with_table(create_taxi_table().await?)
-        .with_session_extension(|mut state| {
-            state
-                .config()
-                .get_or_insert_default()
-                .options_mut()
-                .extensions
-                .insert(IcebergDataFusionConfig::default());
-            state
-        })
-        // One partition, so that the limit is pushed into the scan.
-        .with_config_option("datafusion.execution.target_partitions", 1)
-        .with_config_option("iceberg.execution.eager_file_planning", true)
-        .build()
+async fn a_scan_with_no_files_survives_a_round_trip() -> Result<()> {
+    let harness = eager_harness(create_taxi_table().await?, 3).await?;
+    let plan = harness
+        .physical_plan(
+            "SELECT pickup_date FROM taxi WHERE pickup_date > DATE '2030-01-01'",
+        )
         .await?;
+    let codec = IcebergPhysicalCodec::new(Runtime::current());
+
+    let worker = SessionContext::new().task_ctx();
+    let decoded = round_trip(&plan, &codec, &worker)?;
+
+    insta::assert_snapshot!(displayable(decoded.as_ref()).indent(true), @"
+    FilterExec: pickup_date@0 > 2030-01-01
+      CooperativeExec
+        DataSourceExec: format=iceberg, projection=[pickup_date], provider=eager, planned_files=0
+    ");
+    // Engines run every partition of the stage, so empty groups must survive too.
+    assert_eq!(file_groups(scan(&decoded)), file_groups(scan(&plan)));
+    assert_eq!(collect(decoded, worker).await?, []);
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_scan_keeps_its_fetch_after_a_round_trip() -> Result<()> {
+    // One partition, so that the limit is pushed into the scan.
+    let harness = eager_harness(create_taxi_table().await?, 1).await?;
     let plan = harness
         .physical_plan("SELECT pickup_date FROM taxi LIMIT 2")
         .await?;
     let codec = IcebergPhysicalCodec::new(Runtime::current());
 
     let worker = SessionContext::new().task_ctx();
-    let bytes = physical_plan_to_bytes_with_extension_codec(plan, &codec)?;
-    let decoded = physical_plan_from_bytes_with_extension_codec(&bytes, &worker, &codec)?;
+    let decoded = round_trip(&plan, &codec, &worker)?;
 
     insta::assert_snapshot!(displayable(decoded.as_ref()).indent(true), @"
     CooperativeExec
@@ -186,29 +161,14 @@ async fn a_scan_keeps_its_deletes_after_a_round_trip() -> Result<()> {
     table
         .delete_positions(&[(&files[0], 0), (&files[1], 0)])
         .await?;
-    let harness = IcebergTestHarness::builder()
-        .with_iceberg_table_factory(IcebergTableProviderFactory::new())
-        .with_table(table)
-        .with_session_extension(|mut state| {
-            state
-                .config()
-                .get_or_insert_default()
-                .options_mut()
-                .extensions
-                .insert(IcebergDataFusionConfig::default());
-            state
-        })
-        .with_config_option("iceberg.execution.eager_file_planning", true)
-        .build()
-        .await?;
+    let harness = eager_harness(table, 1).await?;
     let plan = harness
         .physical_plan("SELECT id FROM items ORDER BY id")
         .await?;
     let codec = IcebergPhysicalCodec::new(Runtime::current());
 
     let worker = SessionContext::new().task_ctx();
-    let bytes = physical_plan_to_bytes_with_extension_codec(plan, &codec)?;
-    let decoded = physical_plan_from_bytes_with_extension_codec(&bytes, &worker, &codec)?;
+    let decoded = round_trip(&plan, &codec, &worker)?;
 
     // The first row of each file is deleted.
     insta::assert_snapshot!(pretty_format_batches(&collect(decoded, worker).await?)?, @"
@@ -219,6 +179,29 @@ async fn a_scan_keeps_its_deletes_after_a_round_trip() -> Result<()> {
     | 4  |
     +----+
     ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_decoded_scan_reads_with_the_decoding_sessions_settings() -> Result<()> {
+    let mut table = empty_items().await?;
+    table
+        .append()
+        .file(id_batch(vec![1, 2, 3, 4])?)
+        .commit()
+        .await?;
+    let harness = eager_harness(table, 1).await?;
+    let plan = harness.physical_plan("SELECT id FROM items").await?;
+    let codec = IcebergPhysicalCodec::new(Runtime::current());
+
+    // Reader settings aren't encoded, so the planning session's batch size is lost.
+    let worker = SessionContext::new_with_config(SessionConfig::new().with_batch_size(3))
+        .task_ctx();
+    let decoded = round_trip(&plan, &codec, &worker)?;
+
+    let batches = collect(decoded, worker).await?;
+    let rows: Vec<_> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(rows, [3, 1]);
     Ok(())
 }
 
@@ -271,11 +254,14 @@ async fn iceberg_nodes_that_are_not_encoded_yet_say_so() -> Result<()> {
     ]
     .into_iter()
     .map(|node| {
-        let name = node.name().to_string();
         let error = codec
-            .try_encode(node, &mut Vec::new(), &DefaultPhysicalProtoConverter {})
+            .try_encode(
+                Arc::clone(node),
+                &mut Vec::new(),
+                &DefaultPhysicalProtoConverter {},
+            )
             .unwrap_err();
-        format!("{name}: {error}")
+        format!("{}: {error}", node.name())
     })
     .collect::<Vec<_>>();
 
@@ -289,39 +275,24 @@ async fn iceberg_nodes_that_are_not_encoded_yet_say_so() -> Result<()> {
 
 #[tokio::test]
 async fn a_file_io_codec_supplies_storage_access_when_decoding() -> Result<()> {
-    let harness = IcebergTestHarness::builder()
-        .with_iceberg_table_factory(IcebergTableProviderFactory::new())
-        .with_table(create_taxi_table().await?)
-        .with_session_extension(|mut state| {
-            state
-                .config()
-                .get_or_insert_default()
-                .options_mut()
-                .extensions
-                .insert(IcebergDataFusionConfig::default());
-            state
-        })
-        .with_config_option("iceberg.execution.eager_file_planning", true)
-        .build()
-        .await?;
+    let harness = eager_harness(create_taxi_table().await?, 1).await?;
     let plan = harness
         .physical_plan("SELECT COUNT(pickup_date) AS trips FROM taxi")
         .await?;
     let codec = IcebergPhysicalCodec::new(Runtime::current())
         .with_file_io_codec(Arc::new(LocalFileIOCodec));
     let worker = SessionContext::new().task_ctx();
-    let bytes = physical_plan_to_bytes_with_extension_codec(plan, &codec)?;
 
     let without_file_io_codec = IcebergPhysicalCodec::new(Runtime::current());
     let error = physical_plan_from_bytes_with_extension_codec(
-        &bytes,
+        &physical_plan_to_bytes_with_extension_codec(Arc::clone(&plan), &codec)?,
         &worker,
         &without_file_io_codec,
     )
     .unwrap_err();
     insta::assert_snapshot!(error, @"Execution error: The encoded Iceberg scan needs a FileIOCodec to decode its storage access");
 
-    let decoded = physical_plan_from_bytes_with_extension_codec(&bytes, &worker, &codec)?;
+    let decoded = round_trip(&plan, &codec, &worker)?;
     insta::assert_snapshot!(pretty_format_batches(&collect(decoded, worker).await?)?, @"
     +--------+
     | trips  |
@@ -332,27 +303,62 @@ async fn a_file_io_codec_supplies_storage_access_when_decoding() -> Result<()> {
     Ok(())
 }
 
-/// `plan`'s Iceberg scan.
-fn scan(plan: &Arc<dyn ExecutionPlan>) -> &IcebergDataSource {
-    fn find(plan: &Arc<dyn ExecutionPlan>) -> Option<&IcebergDataSource> {
-        plan.downcast_ref::<DataSourceExec>()
-            .and_then(|exec| exec.data_source().downcast_ref::<IcebergDataSource>())
-            .or_else(|| plan.children().into_iter().find_map(find))
-    }
-    find(plan).unwrap()
+/// Planning sessions for these tests list a table's files while planning, into
+/// `target_partitions` groups.
+async fn eager_harness(
+    table: FixtureTable,
+    target_partitions: usize,
+) -> Result<IcebergTestHarness> {
+    IcebergTestHarness::builder()
+        .with_iceberg_table_factory(IcebergTableProviderFactory::new())
+        .with_table(table)
+        .with_session_extension(|mut state| {
+            state
+                .config()
+                .get_or_insert_default()
+                .options_mut()
+                .extensions
+                .insert(IcebergDataFusionConfig::default());
+            state
+        })
+        .with_config_option("iceberg.execution.eager_file_planning", true)
+        .with_config_option("datafusion.execution.target_partitions", target_partitions)
+        .build()
+        .await
+}
+
+/// Encodes `plan` with `codec`, and decodes it in `worker`'s session.
+fn round_trip(
+    plan: &Arc<dyn ExecutionPlan>,
+    codec: &IcebergPhysicalCodec,
+    worker: &TaskContext,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let bytes = physical_plan_to_bytes_with_extension_codec(Arc::clone(plan), codec)?;
+    physical_plan_from_bytes_with_extension_codec(&bytes, worker, codec)
 }
 
 /// The first node in `plan` named `name`.
-fn node(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Arc<dyn ExecutionPlan> {
-    fn find(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Option<Arc<dyn ExecutionPlan>> {
+fn node<'a>(plan: &'a Arc<dyn ExecutionPlan>, name: &str) -> &'a Arc<dyn ExecutionPlan> {
+    fn find<'a>(
+        plan: &'a Arc<dyn ExecutionPlan>,
+        name: &str,
+    ) -> Option<&'a Arc<dyn ExecutionPlan>> {
         if plan.name() == name {
-            return Some(Arc::clone(plan));
+            return Some(plan);
         }
         plan.children()
             .into_iter()
             .find_map(|child| find(child, name))
     }
     find(plan, name).unwrap()
+}
+
+/// `plan`'s Iceberg scan.
+fn scan(plan: &Arc<dyn ExecutionPlan>) -> &IcebergDataSource {
+    node(plan, "DataSourceExec")
+        .downcast_ref::<DataSourceExec>()
+        .and_then(|exec| exec.data_source().downcast_ref::<IcebergDataSource>())
+        .unwrap()
 }
 
 /// The file scan tasks each partition of an eager scan reads.
@@ -400,16 +406,25 @@ fn id_batch(values: Vec<i64>) -> Result<RecordBatch> {
     )])?)
 }
 
-/// Encodes nothing, and reads local files when decoding.
+/// Writes a marker in place of storage access, and reads local files when
+/// decoding it.
 #[derive(Debug)]
 struct LocalFileIOCodec;
 
+impl LocalFileIOCodec {
+    const MARKER: &[u8] = b"local";
+}
+
 impl FileIOCodec for LocalFileIOCodec {
-    fn try_encode(&self, _file_io: &FileIO, _buf: &mut Vec<u8>) -> Result<()> {
+    fn try_encode(&self, _file_io: &FileIO, buf: &mut Vec<u8>) -> Result<()> {
+        buf.extend_from_slice(Self::MARKER);
         Ok(())
     }
 
-    fn try_decode(&self, _buf: &[u8], _ctx: &TaskContext) -> Result<FileIO> {
+    fn try_decode(&self, buf: &[u8], _ctx: &TaskContext) -> Result<FileIO> {
+        if buf != Self::MARKER {
+            return exec_err!("Unexpected storage access: {buf:?}");
+        }
         Ok(FileIO::new_with_fs())
     }
 }
