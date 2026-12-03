@@ -81,8 +81,10 @@ it does not create one. For catalog-backed access and inserts, register an
 On a partitioned table, set the Iceberg table property `write.distribution-mode`
 to `hash` to group rows with the same transformed partition values in one write
 task. This can reduce small files when several input tasks contain the same key.
-All rows for a hot key then share one writer. By default, the writer accepts the
-input's existing distribution.
+All rows for a hot key then share one writer. An unset property or explicit
+`none` keeps the input distribution, as does `hash` on an unpartitioned table.
+Values are case-insensitive. An unsupported `range` or an unknown value fails
+the insert during planning.
 
 ## Register an Iceberg catalog
 
