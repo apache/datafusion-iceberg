@@ -59,25 +59,56 @@ const SECONDS_PER_DAY: i64 = 86_400;
 /// files until dropped. Each file is a single row group with column chunk
 /// statistics but without page indexes.
 pub async fn create_taxi_table() -> Result<FixtureTable> {
-    let fixtures = FixtureCatalog::try_new().await?;
-    let ident = TableIdent::from_strs(["default", "taxi"]).map_err(df_err)?;
-    let mut table = fixtures
-        .table(ident, taxi_schema())
-        .partition_by("pickup_date", Transform::Identity)
-        .create()
-        .await?;
-    let mut append = table.append().writer_properties(
-        WriterProperties::builder()
-            .set_max_row_group_row_count(Some(TAXI_TRIPS_PER_DAY))
-            .set_statistics_enabled(EnabledStatistics::Chunk)
-            .set_offset_index_disabled(true)
-            .build(),
-    );
-    for day in 0..TAXI_DAYS {
-        append = append.file(taxi_trips(day)?);
+    TaxiTableOptions::default().create().await
+}
+
+/// Options for creating the shared taxi test fixture.
+pub struct TaxiTableOptions {
+    rows_per_group: usize,
+}
+
+impl Default for TaxiTableOptions {
+    fn default() -> Self {
+        Self {
+            rows_per_group: TAXI_TRIPS_PER_DAY,
+        }
     }
-    append.commit().await?;
-    Ok(table)
+}
+
+impl TaxiTableOptions {
+    /// Sets the maximum number of trips per Parquet row group.
+    pub fn with_rows_per_group(mut self, rows: usize) -> Self {
+        self.rows_per_group = rows;
+        self
+    }
+
+    /// Creates the taxi table using these writer settings.
+    pub async fn create(self) -> Result<FixtureTable> {
+        if self.rows_per_group == 0 {
+            return datafusion::common::exec_err!(
+                "Taxi row groups must contain at least one row"
+            );
+        }
+        let fixtures = FixtureCatalog::try_new().await?;
+        let ident = TableIdent::from_strs(["default", "taxi"]).map_err(df_err)?;
+        let mut table = fixtures
+            .table(ident, taxi_schema())
+            .partition_by("pickup_date", Transform::Identity)
+            .create()
+            .await?;
+        let mut append = table.append().writer_properties(
+            WriterProperties::builder()
+                .set_max_row_group_row_count(Some(self.rows_per_group))
+                .set_statistics_enabled(EnabledStatistics::Chunk)
+                .set_offset_index_disabled(true)
+                .build(),
+        );
+        for day in 0..TAXI_DAYS {
+            append = append.file(taxi_trips(day)?);
+        }
+        append.commit().await?;
+        Ok(table)
+    }
 }
 
 /// The taxi table's schema: 13 optional columns with field ids 1 to 13, in
