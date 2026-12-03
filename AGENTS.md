@@ -34,8 +34,8 @@ CI runs these checks. Run them and fix any errors before committing; `cargo fmt 
 
 ```sh
 cargo fmt --all -- --check
-cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --all-features
 ```
 
 - The Rust toolchain is pinned to 1.98.1 in `rust-toolchain.toml`. The same version is repeated in `.github/actions/setup-rust/action.yml`, so bump both together.
@@ -109,6 +109,10 @@ input
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
 - **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.
+
+### Distributed execution (`codec/`, `proto` feature)
+
+`IcebergPhysicalCodec` is a `PhysicalExtensionCodec` that distributed engines (Ballista, datafusion-distributed) compose with their own. It encodes eager scans: their file groups as MessagePack, inside prost messages declared by hand in `codec/proto.rs`; never reuse or renumber a tag there. A lazy scan is refused: it lists its files when it runs and its partitions share that listing, so a process running one partition would read every file. `FileIOCodec` lets an engine replace how storage access is encoded. Writes, commits and metadata tables aren't encoded yet.
 
 ### Errors
 

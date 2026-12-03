@@ -1,0 +1,59 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+//! The protobuf messages [`IcebergPhysicalCodec`](super::IcebergPhysicalCodec)
+//! writes. Tags are part of the wire format: never reuse or renumber one.
+
+use datafusion_proto::protobuf::Schema;
+use prost::{Message, Oneof};
+
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct IcebergPlanNode {
+    #[prost(oneof = "PlanNode", tags = "1")]
+    pub(super) node: Option<PlanNode>,
+}
+
+#[derive(Clone, PartialEq, Oneof)]
+pub(super) enum PlanNode {
+    /// A `DataSourceExec` over an `IcebergDataSource`.
+    #[prost(message, tag = "1")]
+    Scan(IcebergScan),
+}
+
+#[derive(Clone, PartialEq, Message)]
+pub(super) struct IcebergScan {
+    /// The scan's projected output schema.
+    #[prost(message, optional, tag = "1")]
+    pub(super) schema: Option<Schema>,
+    #[prost(uint64, optional, tag = "2")]
+    pub(super) fetch: Option<u64>,
+    #[prost(oneof = "FileIo", tags = "3, 4")]
+    pub(super) file_io: Option<FileIo>,
+    /// The groups of an `EagerFileScanTaskProvider`, as MessagePack.
+    #[prost(bytes = "vec", tag = "5")]
+    pub(super) file_scan_tasks: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Oneof)]
+pub(super) enum FileIo {
+    /// From `FileIO::serialize_all`.
+    #[prost(bytes, tag = "3")]
+    Serialized(Vec<u8>),
+    /// From a `FileIOCodec`.
+    #[prost(bytes, tag = "4")]
+    Custom(Vec<u8>),
+}
