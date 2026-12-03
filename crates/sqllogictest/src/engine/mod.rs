@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+mod codec_round_trip;
 mod datafusion;
 
 use std::collections::HashMap;
@@ -48,15 +49,30 @@ pub enum EngineConfig {
     },
 }
 
+/// How an engine runs the queries of a schedule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionMode {
+    /// Runs each query in the engine's session.
+    Local,
+    /// Plans Iceberg scans eagerly, encodes each plan that reads an Iceberg table
+    /// with the Iceberg physical codec, and runs the decoded plan in a fresh
+    /// session, as a distributed engine's workers would. See `CodecRoundTrip` for
+    /// the plans that run unencoded.
+    CodecRoundTrip,
+}
+
 #[async_trait::async_trait]
 pub trait EngineRunner: Send {
     async fn run_slt_file(&mut self, path: &Path) -> Result<()>;
 }
 
-pub async fn load_engine_runner(config: EngineConfig) -> Result<Box<dyn EngineRunner>> {
+pub async fn load_engine_runner(
+    config: EngineConfig,
+    mode: ExecutionMode,
+) -> Result<Box<dyn EngineRunner>> {
     match config {
         EngineConfig::Datafusion { catalog } => {
-            Ok(Box::new(DataFusionEngine::new(catalog).await?))
+            Ok(Box::new(DataFusionEngine::new(catalog, mode).await?))
         }
     }
 }
@@ -84,7 +100,9 @@ where
 
 #[cfg(test)]
 mod tests {
-    use crate::engine::{DatafusionCatalogConfig, EngineConfig, load_engine_runner};
+    use crate::engine::{
+        DatafusionCatalogConfig, EngineConfig, ExecutionMode, load_engine_runner,
+    };
 
     #[test]
     fn test_deserialize_engine_config() {
@@ -140,7 +158,7 @@ mod tests {
     async fn test_load_datafusion() {
         let config = EngineConfig::Datafusion { catalog: None };
 
-        let result = load_engine_runner(config).await;
+        let result = load_engine_runner(config, ExecutionMode::Local).await;
         assert!(result.is_ok());
     }
 }
