@@ -32,14 +32,14 @@ use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{
-    EquivalenceProperties, LexOrdering, OrderingRequirements, Partitioning, PhysicalExpr,
-    PhysicalSortExpr,
+    Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, Partitioning,
+    PhysicalExpr, PhysicalSortExpr,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties,
-    execute_input_stream,
+    DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties,
+    InputDistributionRequirements, PlanProperties, execute_input_stream,
 };
 use futures::StreamExt;
 use iceberg::arrow::{FieldMatchMode, PROJECTED_PARTITION_VALUE_COLUMN};
@@ -73,6 +73,7 @@ pub struct IcebergWriteExec {
     input: Arc<dyn ExecutionPlan>,
     result_schema: ArrowSchemaRef,
     plan_properties: Arc<PlanProperties>,
+    required_distribution: Distribution,
     required_ordering: Option<OrderingRequirements>,
 }
 
@@ -86,12 +87,15 @@ impl IcebergWriteExec {
     /// otherwise this returns a plan error, as it does for an invalid
     /// `write.datafusion.fanout.enabled` table property.
     ///
-    /// Without fanout, a partitioned table's input must be sorted by partition.
-    /// This node only requires that order: the physical optimizer's
-    /// `EnforceSorting` adds the sort, so a plan run without physical
-    /// optimization must sort its input itself.
+    /// On a partitioned table, `write.distribution-mode=hash` asks the physical
+    /// optimizer to group each Iceberg partition's rows in one write task.
+    /// Without fanout, a partitioned table's input must also be sorted by partition.
+    /// DataFusion's physical optimizer enforces these input requirements.
+    /// Callers executing a plan directly must provide the distribution and
+    /// local ordering themselves.
     pub fn try_new(table: Table, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
-        let required_ordering = Self::partition_ordering(&table, &input)?;
+        let (required_distribution, required_ordering) =
+            Self::partition_requirements(&table, &input)?;
         let plan_properties =
             Self::compute_properties(&input, Self::make_result_schema());
 
@@ -100,6 +104,7 @@ impl IcebergWriteExec {
             input,
             result_schema: Self::make_result_schema(),
             plan_properties,
+            required_distribution,
             required_ordering,
         })
     }
@@ -109,13 +114,10 @@ impl IcebergWriteExec {
         &self.table
     }
 
-    /// The ordering `input` must have. Without fanout, a partitioned table is
-    /// written by the clustered writer, which needs each task's rows sorted by
-    /// `_partition`.
-    fn partition_ordering(
+    fn partition_requirements(
         table: &Table,
         input: &Arc<dyn ExecutionPlan>,
-    ) -> Result<Option<OrderingRequirements>> {
+    ) -> Result<(Distribution, Option<OrderingRequirements>)> {
         let metadata = table.metadata();
         // `execute` reads the property again to pick the writer; reading it
         // here reports an invalid value at planning.
@@ -124,7 +126,7 @@ impl IcebergWriteExec {
             .write_datafusion_fanout_enabled()
             .map_err(to_datafusion_error)?;
         if metadata.default_partition_spec().is_unpartitioned() {
-            return Ok(None);
+            return Ok((Distribution::UnspecifiedDistribution, None));
         }
         let partition = col(PROJECTED_PARTITION_VALUE_COLUMN, &input.schema()).map_err(|_| {
             plan_datafusion_err!(
@@ -132,9 +134,19 @@ impl IcebergWriteExec {
                 table.identifier()
             )
         })?;
-        Ok((!fanout).then(|| {
+        let distribution = if metadata
+            .properties()
+            .get("write.distribution-mode")
+            .is_some_and(|mode| mode.eq_ignore_ascii_case("hash"))
+        {
+            Distribution::KeyPartitioned(vec![Arc::clone(&partition)])
+        } else {
+            Distribution::UnspecifiedDistribution
+        };
+        let ordering = (!fanout).then(|| {
             LexOrdering::from([PhysicalSortExpr::new_default(partition)]).into()
-        }))
+        });
+        Ok((distribution, ordering))
     }
 
     fn compute_properties(
@@ -215,10 +227,15 @@ impl ExecutionPlan for IcebergWriteExec {
         "IcebergWriteExec"
     }
 
-    /// The writer currently accepts its input's partitioning.
-    /// Partition-aware write distribution is tracked in #23.
+    fn input_distribution_requirements(&self) -> InputDistributionRequirements {
+        InputDistributionRequirements::new(vec![self.required_distribution.clone()])
+    }
+
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![false]
+        vec![matches!(
+            self.required_distribution,
+            Distribution::KeyPartitioned(_)
+        )]
     }
 
     fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {

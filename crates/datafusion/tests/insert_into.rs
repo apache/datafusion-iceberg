@@ -32,6 +32,7 @@ use datafusion::error::DataFusionError;
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_plan::{collect, displayable, empty::EmptyExec};
+use futures::TryStreamExt;
 use iceberg::TableIdent;
 use iceberg::spec::{
     Literal, NestedField, PrimitiveType, Schema, Struct, StructType, Transform, Type,
@@ -542,33 +543,30 @@ async fn rejects_non_append_inserts() -> Result<(), Box<dyn Error>> {
 /// The rows the insert tests write, in a single input partition.
 const ROWS: &str = "VALUES (1, 1), (2, 2), (3, 1), (4, 2)";
 
-/// Inserts the rows `source` returns into a new table `t (id, cat)`, partitioned
-/// by `transform` of `cat` if given and written with or without fanout, and
-/// returns the insert's plan and the rows read back.
-async fn insert(
+async fn insert_harness(
+    fixtures: &FixtureCatalog,
     transform: Option<Transform>,
-    fanout: bool,
-    source: &str,
-) -> Result<(String, String), Box<dyn Error>> {
-    let fixtures = FixtureCatalog::try_new().await?;
-    let mut table = fixtures
-        .table(
-            TableIdent::from_strs(["default", "t"])?,
-            Schema::builder()
-                .with_fields(vec![
-                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
-                        .into(),
-                    NestedField::required(2, "cat", Type::Primitive(PrimitiveType::Int))
-                        .into(),
-                ])
-                .build()?,
-        )
-        .property("write.datafusion.fanout.enabled", fanout.to_string());
+    properties: &[(&str, &str)],
+) -> Result<IcebergTestHarness, Box<dyn Error>> {
+    let mut table = fixtures.table(
+        TableIdent::from_strs(["default", "t"])?,
+        Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+                NestedField::required(2, "cat", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+            ])
+            .build()?,
+    );
     if let Some(transform) = transform {
         table = table.partition_by("cat", transform);
     }
+    for &(key, value) in properties {
+        table = table.property(key, value);
+    }
     table.create().await?;
-    let harness = IcebergTestHarness::builder()
+    Ok(IcebergTestHarness::builder()
         .with_catalog(
             "iceberg",
             Arc::new(
@@ -578,8 +576,22 @@ async fn insert(
             ),
         )
         .build()
-        .await?;
+        .await?)
+}
 
+/// Run an insert and read the committed rows back in id order.
+async fn insert(
+    transform: Option<Transform>,
+    fanout: bool,
+    source: &str,
+) -> Result<(String, String), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = insert_harness(
+        &fixtures,
+        transform,
+        &[("write.datafusion.fanout.enabled", &fanout.to_string())],
+    )
+    .await?;
     let (plan, _) = harness
         .query(&format!("INSERT INTO iceberg.default.t {source}"))
         .await?;
@@ -649,6 +661,90 @@ async fn sorts_each_input_partition_without_fanout() -> Result<(), Box<dyn Error
     +----+-----+
     ");
 
+    Ok(())
+}
+
+/// Each input task supplies a row for both truncated keys. Hash distribution
+/// lets one writer collect the two rows for each key into one data file.
+#[tokio::test]
+async fn hash_distributes_writes_by_transformed_partition() -> Result<(), Box<dyn Error>>
+{
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = insert_harness(
+        &fixtures,
+        Some(Transform::Truncate(10)),
+        &[
+            ("write.distribution-mode", "hash"),
+            ("write.datafusion.fanout.enabled", "false"),
+        ],
+    )
+    .await?;
+
+    let (plan, _) = harness
+        .query("INSERT INTO iceberg.default.t VALUES (1, 11), (2, 21) UNION ALL VALUES (3, 19), (4, 29)")
+        .await?;
+
+    let table = fixtures
+        .catalog()
+        .load_table(&TableIdent::from_strs(["default", "t"])?)
+        .await?;
+    let files: Vec<_> = table
+        .scan()
+        .build()?
+        .plan_files()
+        .await?
+        .map_ok(|task| (task.partition().cloned(), task.record_count()))
+        .try_collect()
+        .await?;
+    let file = |key| (Some(Struct::from_iter([Some(Literal::int(key))])), Some(2));
+    assert_eq!(files.len(), 2);
+    assert_eq!(
+        HashSet::from_iter(files),
+        HashSet::from([file(10), file(20)])
+    );
+    insta::assert_snapshot!(plan, @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
+      CoalescePartitionsExec
+        IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+          SortExec: expr=[_partition@2 ASC], preserve_partitioning=[true]
+            RepartitionExec: partitioning=Hash([_partition@2], 16), input_partitions=2
+              ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat_trunc) as _partition]
+                UnionExec
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+    Ok(())
+}
+
+/// Hash mode also lets the optimizer parallelize a single input that exceeds
+/// the session batch size. The fanout writer accepts the resulting rows unsorted.
+#[tokio::test]
+async fn hash_distributes_a_single_input_with_fanout() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = insert_harness(
+        &fixtures,
+        Some(Transform::Identity),
+        &[("write.distribution-mode", "hash")],
+    )
+    .await?;
+    harness
+        .query("SET datafusion.execution.batch_size = 2")
+        .await?;
+    // Isolate the writer's request from parallelism introduced by a projection.
+    harness
+        .query("SET datafusion.optimizer.enable_round_robin_repartition = false")
+        .await?;
+    let (plan, _) = harness
+        .query(&format!("INSERT INTO iceberg.default.t {ROWS}"))
+        .await?;
+    insta::assert_snapshot!(plan, @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
+      CoalescePartitionsExec
+        IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+          RepartitionExec: partitioning=Hash([_partition@2], 16), input_partitions=1
+            ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+              DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
     Ok(())
 }
 

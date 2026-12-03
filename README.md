@@ -78,6 +78,12 @@ it does not create one. For catalog-backed access and inserts, register an
 [catalog provider](crates/datafusion/tests/catalog_provider.rs) and
 [insert](crates/datafusion/tests/insert_into.rs) tests for examples.
 
+On a partitioned table, set the Iceberg table property `write.distribution-mode`
+to `hash` to group rows with the same transformed partition values in one write
+task. This can reduce small files when several input tasks contain the same key.
+All rows for a hot key then share one writer. By default, the writer accepts the
+input's existing distribution.
+
 ## Register an Iceberg catalog
 
 Pass a REST client, an in-memory catalog, or a caching wrapper to
