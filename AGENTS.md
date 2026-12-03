@@ -34,6 +34,7 @@ CI runs these checks. Run them and fix any errors before committing; `cargo fmt 
 
 ```sh
 cargo fmt --all -- --check
+cargo clippy --workspace --locked --all-targets -- -D warnings
 cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 cargo test --workspace --locked --all-features
 ```
@@ -112,7 +113,7 @@ input
 
 ### Distributed execution (`codec/`, `proto` feature)
 
-`IcebergPhysicalCodec` is a `PhysicalExtensionCodec` that distributed engines (Ballista, datafusion-distributed) compose with their own. It encodes eager scans: their file groups as MessagePack, inside prost messages declared by hand in `codec/proto.rs`; never reuse or renumber a tag there. A lazy scan is refused: it lists its files when it runs and its partitions share that listing, so a process running one partition would read every file. `FileIOCodec` lets an engine replace how storage access is encoded. Writes, commits and metadata tables aren't encoded yet.
+`IcebergPhysicalCodec` is a `PhysicalExtensionCodec` that distributed engines (Ballista, datafusion-distributed) compose with their own. It encodes eager scans: their file groups as MessagePack, inside prost messages declared by hand in `codec/proto.rs`; never reuse or renumber a tag there. A lazy scan is refused: it lists its files when it runs and its partitions share that listing, so a process running one partition would read every file. `FileIOCodec` lets an engine replace how storage access is encoded. Each node records this crate's version, and decoding refuses a node from another version. Writes, commits and metadata tables aren't encoded yet; encoding them fails with an error that says so.
 
 ### Errors
 

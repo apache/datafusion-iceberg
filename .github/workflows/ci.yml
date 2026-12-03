@@ -63,6 +63,8 @@ jobs:
         with:
           components: clippy
           cache: "true"
+      # Without features too, since tests only build with all of them.
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
 
   test:

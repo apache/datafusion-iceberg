@@ -41,7 +41,9 @@ use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use iceberg::{Runtime, TableIdent};
 use iceberg_datafusion::codec::{FileIOCodec, IcebergPhysicalCodec};
 use iceberg_datafusion::read::{EagerFileScanTaskProvider, IcebergDataSource};
-use iceberg_datafusion::{IcebergDataFusionConfig, IcebergTableProviderFactory};
+use iceberg_datafusion::{
+    IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProviderFactory,
+};
 use iceberg_datafusion_test_tools::{
     FixtureCatalog, FixtureTable, IcebergTestHarness, create_taxi_table,
 };
@@ -243,6 +245,49 @@ async fn a_lazy_scan_is_not_encoded() -> Result<()> {
 }
 
 #[tokio::test]
+async fn iceberg_nodes_that_are_not_encoded_yet_say_so() -> Result<()> {
+    let table = create_taxi_table().await?;
+    let catalog = IcebergCatalogProvider::catalog_builder(table.catalog())
+        .build()
+        .await?;
+    let harness = IcebergTestHarness::builder()
+        .with_catalog("iceberg", Arc::new(catalog))
+        .build()
+        .await?;
+    let insert = harness
+        .physical_plan(
+            "INSERT INTO iceberg.default.taxi SELECT * FROM iceberg.default.taxi",
+        )
+        .await?;
+    let snapshots = harness
+        .physical_plan("SELECT * FROM iceberg.default.taxi$snapshots")
+        .await?;
+    let codec = IcebergPhysicalCodec::new(Runtime::current());
+
+    let errors = [
+        node(&insert, "DataSinkExec"),
+        node(&insert, "IcebergWriteExec"),
+        node(&snapshots, "DataSourceExec"),
+    ]
+    .into_iter()
+    .map(|node| {
+        let name = node.name().to_string();
+        let error = codec
+            .try_encode(node, &mut Vec::new(), &DefaultPhysicalProtoConverter {})
+            .unwrap_err();
+        format!("{name}: {error}")
+    })
+    .collect::<Vec<_>>();
+
+    insta::assert_snapshot!(errors.join("\n"), @"
+    DataSinkExec: This feature is not implemented: An Iceberg commit can't be encoded yet
+    IcebergWriteExec: This feature is not implemented: An Iceberg write can't be encoded yet
+    DataSourceExec: This feature is not implemented: An Iceberg metadata table scan can't be encoded yet
+    ");
+    Ok(())
+}
+
+#[tokio::test]
 async fn a_file_io_codec_supplies_storage_access_when_decoding() -> Result<()> {
     let harness = IcebergTestHarness::builder()
         .with_iceberg_table_factory(IcebergTableProviderFactory::new())
@@ -295,6 +340,19 @@ fn scan(plan: &Arc<dyn ExecutionPlan>) -> &IcebergDataSource {
             .or_else(|| plan.children().into_iter().find_map(find))
     }
     find(plan).unwrap()
+}
+
+/// The first node in `plan` named `name`.
+fn node(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Arc<dyn ExecutionPlan> {
+    fn find(plan: &Arc<dyn ExecutionPlan>, name: &str) -> Option<Arc<dyn ExecutionPlan>> {
+        if plan.name() == name {
+            return Some(Arc::clone(plan));
+        }
+        plan.children()
+            .into_iter()
+            .find_map(|child| find(child, name))
+    }
+    find(plan, name).unwrap()
 }
 
 /// The file scan tasks each partition of an eager scan reads.

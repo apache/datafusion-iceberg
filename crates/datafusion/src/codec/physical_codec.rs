@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{Schema, SchemaRef};
 use datafusion::common::{exec_datafusion_err, exec_err, not_impl_err};
+use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::error::Result;
 use datafusion::execution::TaskContext;
@@ -35,11 +36,17 @@ use iceberg::scan::FileScanTask;
 use prost::Message;
 
 use super::proto::{FileIo, IcebergPlanNode, IcebergScan, PlanNode};
+use crate::metadata::IcebergMetadataDataSource;
 use crate::read::{
     EagerFileScanTaskProvider, FileScanTaskProvider, IcebergDataSource,
     LazyFileScanTaskProvider,
 };
 use crate::to_datafusion_error;
+use crate::write::{IcebergCommitSink, IcebergWriteExec};
+
+/// Written into every encoded node. Decoding refuses a node from another version,
+/// whose file scan tasks may have fields this one would silently drop.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// A [`PhysicalExtensionCodec`] for Iceberg scans, so that a distributed engine
 /// can run them in other processes.
@@ -56,17 +63,18 @@ use crate::to_datafusion_error;
 /// own in a [`ComposedPhysicalExtensionCodec`]. Reader settings aren't encoded: a
 /// decoded scan takes them from the decoding session, as
 /// [`IcebergDataSource::builder`] does. Encoding and decoding must run the same
-/// version of this crate: file scan tasks use iceberg-rust's serde format, which
-/// can change between revisions.
+/// version of this crate, since file scan tasks use iceberg-rust's serde format,
+/// which can change between revisions. Decoding fails for a node encoded by
+/// another version of this crate, but can't tell two iceberg-rust revisions apart
+/// under one version.
 ///
 /// An encoded scan holds the table's storage credentials, unless a
 /// [`FileIOCodec`] leaves them out. For an encrypted table, it also holds the
 /// keys of the files it reads. Send encoded plans only over trusted, encrypted
 /// connections.
 ///
-/// TODO: encode writes, commits and metadata table scans.
-///
 /// [`ComposedPhysicalExtensionCodec`]: datafusion_proto::physical_plan::ComposedPhysicalExtensionCodec
+// TODO: encode writes, commits and metadata table scans.
 #[derive(Debug, Clone)]
 pub struct IcebergPhysicalCodec {
     runtime: Runtime,
@@ -190,6 +198,13 @@ impl PhysicalExtensionCodec for IcebergPhysicalCodec {
         let node = IcebergPlanNode::decode(buf).map_err(|error| {
             exec_datafusion_err!("Failed to decode an Iceberg plan node: {error}")
         })?;
+        if node.version != VERSION {
+            return exec_err!(
+                "This Iceberg plan node was encoded by iceberg-datafusion {}, but \
+                 is being decoded by {VERSION}. Run the same version everywhere",
+                node.version
+            );
+        }
         match node.node {
             Some(PlanNode::Scan(scan)) => {
                 if !inputs.is_empty() {
@@ -216,10 +231,14 @@ impl PhysicalExtensionCodec for IcebergPhysicalCodec {
             .downcast_ref::<DataSourceExec>()
             .and_then(|exec| exec.data_source().downcast_ref::<IcebergDataSource>())
         else {
-            return not_impl_err!("{} isn't an Iceberg plan node", node.name());
+            return match not_yet_encoded(node.as_ref()) {
+                Some(what) => not_impl_err!("{what} can't be encoded yet"),
+                None => not_impl_err!("{} isn't an Iceberg plan node", node.name()),
+            };
         };
         let node = IcebergPlanNode {
             node: Some(PlanNode::Scan(self.encode_scan(source)?)),
+            version: VERSION.to_string(),
         };
         node.encode(buf).map_err(|error| {
             exec_datafusion_err!("Failed to encode an Iceberg plan node: {error}")
@@ -227,11 +246,68 @@ impl PhysicalExtensionCodec for IcebergPhysicalCodec {
     }
 }
 
+/// Names this crate's nodes that [`IcebergPhysicalCodec`] doesn't encode yet.
+fn not_yet_encoded(node: &dyn ExecutionPlan) -> Option<&'static str> {
+    if node.is::<IcebergWriteExec>() {
+        return Some("An Iceberg write");
+    }
+    if let Some(exec) = node.downcast_ref::<DataSinkExec>()
+        && (exec.sink() as &dyn Any).is::<IcebergCommitSink>()
+    {
+        return Some("An Iceberg commit");
+    }
+    if let Some(exec) = node.downcast_ref::<DataSourceExec>()
+        && exec.data_source().is::<IcebergMetadataDataSource>()
+    {
+        return Some("An Iceberg metadata table scan");
+    }
+    None
+}
+
 /// Encodes the storage access of the scans an [`IcebergPhysicalCodec`] encodes,
 /// in place of [`FileIO::serialize_all`]. For example, a codec can leave storage
 /// credentials out and supply the decoding process's own.
 pub trait FileIOCodec: Debug + Send + Sync {
+    /// Writes what [`Self::try_decode`] needs to rebuild `file_io` into `buf`.
+    /// Runs where the plan is encoded.
     fn try_encode(&self, file_io: &FileIO, buf: &mut Vec<u8>) -> Result<()>;
 
+    /// Rebuilds storage access from what [`Self::try_encode`] wrote, in the
+    /// decoding process. `ctx` is the decoding session's, so the codec can supply
+    /// that process's credentials.
     fn try_decode(&self, buf: &[u8], ctx: &TaskContext) -> Result<FileIO>;
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion_proto::physical_plan::DefaultPhysicalProtoConverter;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn refuses_a_node_encoded_by_another_version() {
+        let node = IcebergPlanNode {
+            node: None,
+            version: "0.1.0".to_string(),
+        };
+        let codec = IcebergPhysicalCodec::new(Runtime::current());
+
+        let error = codec
+            .try_decode(
+                &node.encode_to_vec(),
+                &[],
+                &TaskContext::default(),
+                &DefaultPhysicalProtoConverter {},
+            )
+            .unwrap_err();
+
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "Execution error: This Iceberg plan node was encoded by \
+                 iceberg-datafusion 0.1.0, but is being decoded by {VERSION}. Run \
+                 the same version everywhere"
+            )
+        );
+    }
 }

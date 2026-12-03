@@ -25,6 +25,9 @@ use prost::{Message, Oneof};
 pub(super) struct IcebergPlanNode {
     #[prost(oneof = "PlanNode", tags = "1")]
     pub(super) node: Option<PlanNode>,
+    /// The version of this crate that encoded the node, which must also decode it.
+    #[prost(string, tag = "2")]
+    pub(super) version: String,
 }
 
 #[derive(Clone, PartialEq, Oneof)]
