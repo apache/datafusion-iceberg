@@ -3434,8 +3434,10 @@ dependencies = [
  "iceberg-datafusion-test-tools",
  "insta",
  "parquet",
+ "serde",
  "tempfile",
  "tokio",
+ "typetag",
  "uuid",
 ]
 

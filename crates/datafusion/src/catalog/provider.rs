@@ -20,13 +20,13 @@ use std::sync::Arc;
 
 use datafusion::catalog::{CatalogProvider, SchemaProvider};
 use datafusion::common::config_err;
-use datafusion::error::Result;
+use datafusion::error::{DataFusionError, Result};
 use futures::future::try_join_all;
 use iceberg::table::Table;
 use iceberg::{Catalog, TableIdent};
 
 use super::schema::IcebergSchemaProvider;
-use crate::to_datafusion_error;
+use crate::{IcebergTableProviderOptions, to_datafusion_error};
 
 /// Exposes Iceberg namespaces as DataFusion schemas.
 #[derive(Debug)]
@@ -41,6 +41,7 @@ impl IcebergCatalogProvider {
         IcebergCatalogProviderBuilder {
             catalog,
             fixed_tables: None,
+            table_options: IcebergTableProviderOptions::default(),
         }
     }
 
@@ -83,9 +84,16 @@ impl CatalogProvider for IcebergCatalogProvider {
 pub struct IcebergCatalogProviderBuilder {
     catalog: Arc<dyn Catalog>,
     fixed_tables: Option<Vec<TableIdent>>,
+    table_options: IcebergTableProviderOptions,
 }
 
 impl IcebergCatalogProviderBuilder {
+    /// Applies scan settings to tables resolved through this catalog.
+    pub fn with_table_options(mut self, options: IcebergTableProviderOptions) -> Self {
+        self.table_options = options;
+        self
+    }
+
     /// Exposes only these live tables, without listing the catalog. Tables can
     /// receive appends, but SQL cannot change the configured membership.
     pub fn with_fixed_tables(
@@ -104,7 +112,10 @@ impl IcebergCatalogProviderBuilder {
             for id in tables {
                 schemas
                     .entry(id.namespace)
-                    .or_insert_with_key(|ns| IcebergSchemaProvider::fixed(ns.clone()))
+                    .or_insert_with_key(|ns| {
+                        IcebergSchemaProvider::fixed(ns.clone())
+                            .with_table_options(self.table_options.clone())
+                    })
                     .add_live(id.name, catalog.clone());
             }
             return IcebergCatalogProvider::from_schemas(schemas.into_values());
@@ -113,11 +124,17 @@ impl IcebergCatalogProviderBuilder {
             .list_namespaces(None)
             .await
             .map_err(to_datafusion_error)?;
-        let schemas = try_join_all(
-            namespaces
-                .into_iter()
-                .map(|ns| IcebergSchemaProvider::try_new(catalog.clone(), ns)),
-        )
+        let schemas = try_join_all(namespaces.into_iter().map(|ns| {
+            let catalog = catalog.clone();
+            let options = self.table_options.clone();
+            async move {
+                Ok::<_, DataFusionError>(
+                    IcebergSchemaProvider::try_new(catalog, ns)
+                        .await?
+                        .with_table_options(options),
+                )
+            }
+        }))
         .await?;
         IcebergCatalogProvider::from_schemas(schemas)
     }
@@ -127,9 +144,16 @@ impl IcebergCatalogProviderBuilder {
 #[derive(Debug, Default)]
 pub struct IcebergStaticCatalogBuilder {
     tables: Vec<(Table, Option<i64>)>,
+    table_options: IcebergTableProviderOptions,
 }
 
 impl IcebergStaticCatalogBuilder {
+    /// Applies scan settings to every detached table in this catalog.
+    pub fn with_table_options(mut self, options: IcebergTableProviderOptions) -> Self {
+        self.table_options = options;
+        self
+    }
+
     /// Adds a table under its Iceberg identifier using the supplied metadata.
     pub fn add_static_table(mut self, table: Table) -> Self {
         self.tables.push((table, None));
@@ -148,7 +172,10 @@ impl IcebergStaticCatalogBuilder {
         for (table, snapshot) in self.tables {
             schemas
                 .entry(table.identifier().namespace().clone())
-                .or_insert_with_key(|ns| IcebergSchemaProvider::fixed(ns.clone()))
+                .or_insert_with_key(|ns| {
+                    IcebergSchemaProvider::fixed(ns.clone())
+                        .with_table_options(self.table_options.clone())
+                })
                 .add_static(table, snapshot)?;
         }
         IcebergCatalogProvider::from_schemas(schemas.into_values())

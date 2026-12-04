@@ -28,7 +28,7 @@ use iceberg::TableIdent;
 use iceberg::io::{FileIOBuilder, LocalFsStorageFactory, StorageFactory};
 use iceberg::table::StaticTable;
 
-use super::IcebergTableProvider;
+use super::{IcebergTableProvider, IcebergTableProviderOptions};
 use crate::to_datafusion_error;
 
 /// A factory that implements DataFusion's `TableProviderFactory` to create [`IcebergTableProvider`] instances.
@@ -99,20 +99,26 @@ use crate::to_datafusion_error;
 #[derive(Debug, Default)]
 pub struct IcebergTableProviderFactory {
     storage_factory: Option<Arc<dyn StorageFactory>>,
+    table_options: IcebergTableProviderOptions,
 }
 
 impl IcebergTableProviderFactory {
     pub fn new() -> Self {
-        Self {
-            storage_factory: None,
-        }
+        Self::default()
     }
 
     /// Create a new factory with a custom storage factory for creating FileIO instances.
     pub fn new_with_storage_factory(storage_factory: Arc<dyn StorageFactory>) -> Self {
         Self {
             storage_factory: Some(storage_factory),
+            ..Self::default()
         }
+    }
+
+    /// Applies process-local settings to every table created by this factory.
+    pub fn with_table_options(mut self, options: IcebergTableProviderOptions) -> Self {
+        self.table_options = options;
+        self
     }
 }
 
@@ -144,7 +150,8 @@ impl TableProviderFactory for IcebergTableProviderFactory {
         .await?
         .into_table();
 
-        let provider = IcebergTableProvider::from_table(table, None)?;
+        let provider = IcebergTableProvider::from_table(table, None)?
+            .with_options(self.table_options.clone());
 
         Ok(Arc::new(provider))
     }
