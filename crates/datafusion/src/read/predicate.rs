@@ -45,18 +45,8 @@ impl Converted {
 pub fn convert_filters_to_predicate(filters: &[Expr]) -> Option<Predicate> {
     filters
         .iter()
-        .filter_map(convert_filter_to_predicate)
+        .filter_map(|expr| predicate(expr).map(Converted::into_predicate))
         .reduce(Predicate::and)
-}
-
-fn convert_filter_to_predicate(expr: &Expr) -> Option<Predicate> {
-    // A bare column as a whole filter is a boolean column check: `col = true`.
-    // TODO: Also convert it as an AND or OR operand, as `NOT col` already is.
-    // `col = true` is equivalent to a boolean column, so that is sound.
-    match column(expr) {
-        Some(column) => Some(column.equal_to(Datum::bool(true))),
-        None => predicate(expr).map(Converted::into_predicate),
-    }
 }
 
 /// Converts a filter expression, or returns `None` if no part of it can be
@@ -74,8 +64,13 @@ fn predicate(expr: &Expr) -> Option<Converted> {
             right,
         }) => return Some(or(predicate(left)?, predicate(right)?)),
         Expr::BinaryExpr(binary) => comparison(binary)?,
+        // A bare column in filter position is a boolean column check: `col = true`.
+        // Null matches neither `col` nor `col = true`, so this is exact.
+        Expr::Column(column) => Reference::new(column.name()).equal_to(Datum::bool(true)),
         Expr::Not(inner) => match column(inner) {
-            // NOT of a bare boolean column: `col = false`
+            // Convert `NOT col` directly to `col = false` instead of `!(col = true)`:
+            // Iceberg rewrites `!(col = true)` to `col != true`, which metrics pruning
+            // cannot use to skip files, whereas `col = false` can.
             Some(column) => column.equal_to(Datum::bool(false)),
             None => match predicate(inner)? {
                 Converted::Exact(p) => !p,
@@ -509,9 +504,18 @@ mod tests {
     fn test_predicate_conversion_with_boolean_column() {
         let b = || Reference::new("b");
         let foo = || Reference::new("foo");
+        // Pass a single unsplit filter so top-level `AND` exercises `predicate`'s
+        // `Operator::And` branch rather than `split_conjunction`.
+        let df_schema = create_test_schema();
+        let convert_single = |sql: &str| {
+            let expr = SessionContext::new()
+                .parse_sql_expr(sql, &df_schema)
+                .unwrap();
+            convert_filters_to_predicate(&[expr])
+        };
 
-        // A bare boolean column is a filter only on its own. A top-level AND is
-        // split into separate filters, so `b` here is on its own.
+        // Bare boolean columns convert to `col = true` (and `NOT col` to `col = false`)
+        // everywhere in a filter expression, as `Converted::Exact` (issue 145).
         assert_eq!(
             convert_to_iceberg_predicate("b"),
             Some(b().equal_to(Datum::bool(true)))
@@ -521,24 +525,55 @@ mod tests {
             Some(b().equal_to(Datum::bool(false)))
         );
         assert_eq!(
-            convert_to_iceberg_predicate("b and foo > 1"),
+            convert_single("b and foo > 1"),
             Some(
                 b().equal_to(Datum::bool(true))
                     .and(foo().greater_than(Datum::long(1)))
             )
         );
-
-        // As an operand of OR or of a nested AND, it isn't converted.
-        assert_eq!(convert_to_iceberg_predicate("b or foo > 1"), None);
+        assert_eq!(
+            convert_to_iceberg_predicate("b or foo > 1"),
+            Some(
+                b().equal_to(Datum::bool(true))
+                    .or(foo().greater_than(Datum::long(1)))
+            )
+        );
         assert_eq!(
             convert_to_iceberg_predicate("(b and foo > 1) or foo < 0"),
             Some(
-                foo()
-                    .greater_than(Datum::long(1))
+                b().equal_to(Datum::bool(true))
+                    .and(foo().greater_than(Datum::long(1)))
                     .or(foo().less_than(Datum::long(0)))
             )
         );
-        assert_eq!(convert_to_iceberg_predicate("not (b and foo > 1)"), None);
+        assert_eq!(
+            convert_to_iceberg_predicate("not (b and foo > 1)"),
+            Some(
+                !(b()
+                    .equal_to(Datum::bool(true))
+                    .and(foo().greater_than(Datum::long(1))))
+            )
+        );
+        assert_eq!(
+            convert_to_iceberg_predicate("not (b or foo > 1)"),
+            Some(
+                !(b()
+                    .equal_to(Datum::bool(true))
+                    .or(foo().greater_than(Datum::long(1))))
+            )
+        );
+
+        // Soundness with an unconvertible sibling: AND keeps the convertible side as
+        // `Implied`, while OR and NOT of an `Implied` conjunction are dropped.
+        assert_eq!(
+            convert_single("b and length(bar) = 1"),
+            Some(b().equal_to(Datum::bool(true)))
+        );
+        assert_eq!(
+            convert_to_iceberg_predicate("not (b and length(bar) = 1)"),
+            None
+        );
+        assert_eq!(convert_to_iceberg_predicate("b or length(bar) = 1"), None);
     }
 
     #[test]
