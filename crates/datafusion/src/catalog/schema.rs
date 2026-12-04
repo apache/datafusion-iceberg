@@ -26,7 +26,6 @@ use datafusion::common::{
 };
 use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
-use datafusion::execution::TaskContext;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
@@ -213,7 +212,6 @@ impl SchemaProvider for IcebergSchemaProvider {
             // Create a new runtime handle to execute the async work
             let rt = tokio::runtime::Handle::current();
             rt.block_on(async move {
-                // Verify the input table is empty - CREATE TABLE only accepts schema definition
                 ensure_table_is_empty(&table).await?;
 
                 catalog
@@ -269,22 +267,20 @@ impl SchemaProvider for IcebergSchemaProvider {
     }
 }
 
-/// Verifies that a table provider contains no data by scanning with LIMIT 1.
-/// Returns an error if the table has any rows.
+/// Returns an error if the table has a row. `CREATE TABLE … AS` can't write
+/// rows, so it creates a table only when the query returns none. The rows can
+/// be in any partition: DataFusion keeps the query's partitioning.
 async fn ensure_table_is_empty(table: &Arc<dyn TableProvider>) -> Result<()> {
-    let session_ctx = SessionContext::new();
-    let exec_plan = table.scan(&session_ctx.state(), None, &[], Some(1)).await?;
-
-    let task_ctx = Arc::new(TaskContext::default());
-    let stream = exec_plan.execute(0, task_ctx)?;
-
-    let batches: Vec<_> = stream.try_collect().await?;
-    let has_data = batches.iter().any(|batch| batch.num_rows() > 0);
-
-    if has_data {
-        return exec_err!("register_table does not support tables with data.");
+    let state = SessionContext::new().state();
+    let plan = table.scan(&state, None, &[], Some(1)).await?;
+    for partition in 0..plan.properties().output_partitioning().partition_count() {
+        let mut stream = plan.execute(partition, state.task_ctx())?;
+        while let Some(batch) = stream.try_next().await? {
+            if batch.num_rows() > 0 {
+                return exec_err!("register_table does not support tables with data.");
+            }
+        }
     }
-
     Ok(())
 }
 

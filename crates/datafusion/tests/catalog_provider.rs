@@ -21,8 +21,12 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::sync::Arc;
 
+use datafusion::arrow::array::Int32Array;
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use datafusion::arrow::record_batch::RecordBatch;
+use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::catalog::CatalogProvider;
+use datafusion::datasource::MemTable;
 use datafusion::execution::context::SessionContext;
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
@@ -234,5 +238,61 @@ async fn static_builder_accumulates_tables_by_identifier() -> Result<(), Box<dyn
             .build()
             .is_err()
     );
+    Ok(())
+}
+
+/// `CREATE TABLE … AS` can't write rows, so it refuses input with a row in
+/// any partition, and creates the table when every partition is empty.
+#[tokio::test]
+async fn create_table_as_checks_every_input_partition() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    fixtures
+        .catalog()
+        .create_namespace(&NamespaceIdent::new("ns".to_string()), HashMap::new())
+        .await?;
+    let ctx = SessionContext::new();
+    ctx.register_catalog(
+        "c",
+        Arc::new(
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?,
+        ),
+    );
+    let schema = Arc::new(ArrowSchema::new(vec![Field::new(
+        "id",
+        DataType::Int32,
+        false,
+    )]));
+    let batch = |ids: Vec<i32>| {
+        RecordBatch::try_new(schema.clone(), vec![Arc::new(Int32Array::from(ids))])
+    };
+    // One row, in the middle partition and after an empty batch, so a check of
+    // only the first or last partition, or the first batch, misses it. The
+    // CTAS input keeps this layout.
+    let partitions = vec![vec![], vec![batch(vec![])?, batch(vec![1])?], vec![]];
+    ctx.register_table("src", Arc::new(MemTable::try_new(schema, partitions)?))?;
+
+    let err = ctx
+        .sql("CREATE TABLE c.ns.t AS SELECT * FROM src")
+        .await
+        .unwrap_err();
+    insta::assert_snapshot!(err, @"Execution error: register_table does not support tables with data.");
+
+    // Creating `t` now also shows the refused statement didn't create it.
+    ctx.sql("CREATE TABLE c.ns.t AS SELECT * FROM src WHERE id > 1")
+        .await?;
+    let count = ctx
+        .sql("SELECT count(*) FROM c.ns.t")
+        .await?
+        .collect()
+        .await?;
+    insta::assert_snapshot!(pretty_format_batches(&count)?, @r"
+    +----------+
+    | count(*) |
+    +----------+
+    | 0        |
+    +----------+
+    ");
     Ok(())
 }
