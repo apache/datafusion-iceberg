@@ -33,6 +33,7 @@ enum-ordinalize = "4.3.0"
 env_logger = "0.11.8"
 iceberg = { workspace = true }
 iceberg-datafusion = { workspace = true }
+iceberg-datafusion-test-tools = { workspace = true }
 indicatif = "0.18"
 log = "0.4.28"
 serde = { version = "1.0.219", features = ["rc"] }

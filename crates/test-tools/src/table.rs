@@ -25,7 +25,8 @@ use datafusion::error::Result;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::memory::MemoryCatalog;
 use iceberg::spec::{
-    Schema, TableMetadata, Transform, UnboundPartitionField, UnboundPartitionSpec,
+    NullOrder, Schema, SortDirection, SortField, SortOrder, TableMetadata, Transform,
+    UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::table::Table;
 use iceberg::{Catalog, MetadataLocation, TableCreation, TableIdent};
@@ -36,8 +37,8 @@ use crate::error::df_err;
 
 /// Describes a new table, which [`TableBuilder::create`] then creates.
 ///
-/// It covers what is fixed at creation: schema, partition spec and
-/// properties. The table starts with no snapshot; add data with
+/// It covers what is fixed at creation: schema, partition spec, sort order
+/// and properties. The table starts with no snapshot; add data with
 /// [`FixtureTable::append`].
 pub struct TableBuilder {
     catalog: Arc<MemoryCatalog>,
@@ -45,6 +46,7 @@ pub struct TableBuilder {
     ident: TableIdent,
     schema: Schema,
     partition_fields: Vec<(String, Transform)>,
+    sort_fields: Vec<(String, SortDirection, NullOrder)>,
     properties: HashMap<String, String>,
 }
 
@@ -61,6 +63,7 @@ impl TableBuilder {
             ident,
             schema,
             partition_fields: Vec::new(),
+            sort_fields: Vec::new(),
             properties: HashMap::new(),
         }
     }
@@ -74,6 +77,21 @@ impl TableBuilder {
         transform: Transform,
     ) -> Self {
         self.partition_fields.push((column.into(), transform));
+        self
+    }
+
+    /// Adds top-level `column` to the table's sort order, after the columns of
+    /// earlier calls, so the first call's column is the primary sort key.
+    /// [`Append`] writes each file's rows in this order and records it in the
+    /// file metadata.
+    pub fn sort_by(
+        mut self,
+        column: impl Into<String>,
+        direction: SortDirection,
+        null_order: NullOrder,
+    ) -> Self {
+        self.sort_fields
+            .push((column.into(), direction, null_order));
         self
     }
 
@@ -102,6 +120,20 @@ impl TableBuilder {
                 )
                 .map_err(df_err)?;
         }
+        let mut sort_order = SortOrder::builder();
+        for (column, direction, null_order) in self.sort_fields {
+            let source = self.schema.field_by_name(&column).ok_or_else(|| {
+                exec_datafusion_err!("cannot sort by {column}: no such column")
+            })?;
+            sort_order.with_sort_field(
+                SortField::builder()
+                    .source_id(source.id)
+                    .transform(Transform::Identity)
+                    .direction(direction)
+                    .null_order(null_order)
+                    .build(),
+            );
+        }
 
         let namespace = self.ident.namespace();
         if !self
@@ -123,6 +155,7 @@ impl TableBuilder {
                     .name(self.ident.name().to_string())
                     .schema(self.schema)
                     .partition_spec(partition_spec.build())
+                    .sort_order(sort_order.build_unbound().map_err(df_err)?)
                     .properties(self.properties)
                     .build(),
             )

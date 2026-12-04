@@ -1,0 +1,146 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Queries over `taxi`, whose sort order is `pickup_at` ascending with nulls
+# first, Iceberg's default for ascending. It has one file per day, and each
+# file's rows are in that order. The scan doesn't report the files' order,
+# so DataFusion sorts in every plan below.
+
+statement ok
+SET datafusion.explain.physical_plan_only = true
+
+# Plan the files before execution, with one target partition per daily file,
+# so that each partition reads one file.
+statement ok
+SET iceberg.execution.eager_file_planning = true
+
+statement ok
+SET datafusion.execution.target_partitions = 7
+
+# The first trips. This query asks for the table's sort order.
+query TT
+EXPLAIN SELECT pickup_at, trip_distance, total_amount FROM taxi
+ORDER BY pickup_at NULLS FIRST LIMIT 5
+----
+physical_plan
+01)SortPreservingMergeExec: [pickup_at@0 ASC], fetch=5
+02)--SortExec: TopK(fetch=5), expr=[pickup_at@0 ASC], preserve_partitioning=[true]
+03)----DataSourceExec: format=iceberg, projection=[pickup_at, trip_distance, total_amount], provider=eager, planned_files=7
+
+query PRR
+SELECT pickup_at, trip_distance, total_amount FROM taxi
+ORDER BY pickup_at NULLS FIRST LIMIT 5
+----
+2024-01-08T00:00:02 3.41 23.66
+2024-01-08T00:00:05 4.15 25.1
+2024-01-08T00:00:08 0.4 11.67
+2024-01-08T00:00:13 6.32 32.95
+2024-01-08T00:00:14 0.42 13.88
+
+# DataFusion's ascending default is nulls last. `pickup_at` is optional, so
+# the table's nulls-first order doesn't satisfy it.
+query TT
+EXPLAIN SELECT pickup_at, trip_distance, total_amount FROM taxi
+ORDER BY pickup_at LIMIT 5
+----
+physical_plan
+01)SortPreservingMergeExec: [pickup_at@0 ASC NULLS LAST], fetch=5
+02)--SortExec: TopK(fetch=5), expr=[pickup_at@0 ASC NULLS LAST], preserve_partitioning=[true]
+03)----DataSourceExec: format=iceberg, projection=[pickup_at, trip_distance, total_amount], provider=eager, planned_files=7
+
+# The latest trips. An ascending order can't serve a descending one.
+query TT
+EXPLAIN SELECT pickup_at, trip_distance, total_amount FROM taxi
+ORDER BY pickup_at DESC LIMIT 5
+----
+physical_plan
+01)SortPreservingMergeExec: [pickup_at@0 DESC], fetch=5
+02)--SortExec: TopK(fetch=5), expr=[pickup_at@0 DESC], preserve_partitioning=[true]
+03)----DataSourceExec: format=iceberg, projection=[pickup_at, trip_distance, total_amount], provider=eager, planned_files=7
+
+# Trips per hour. `date_trunc` preserves the order of its input.
+query TT
+EXPLAIN SELECT date_trunc('hour', pickup_at) AS hour, COUNT(*) AS trips FROM taxi
+GROUP BY hour ORDER BY hour NULLS FIRST LIMIT 3
+----
+physical_plan
+01)SortPreservingMergeExec: [hour@0 ASC], fetch=3
+02)--ProjectionExec: expr=[date_trunc(Utf8("hour"),taxi.pickup_at)@0 as hour, count(Int64(1))@1 as trips]
+03)----SortExec: TopK(fetch=3), expr=[date_trunc(Utf8("hour"),taxi.pickup_at)@0 ASC], preserve_partitioning=[true]
+04)------AggregateExec: mode=FinalPartitioned, gby=[date_trunc(Utf8("hour"),taxi.pickup_at)@0 as date_trunc(Utf8("hour"),taxi.pickup_at)], aggr=[count(Int64(1))]
+05)--------RepartitionExec: partitioning=Hash([date_trunc(Utf8("hour"),taxi.pickup_at)@0], 7), input_partitions=7
+06)----------AggregateExec: mode=Partial, gby=[date_trunc(hour, pickup_at@0) as date_trunc(Utf8("hour"),taxi.pickup_at)], aggr=[count(Int64(1))]
+07)------------DataSourceExec: format=iceberg, projection=[pickup_at], provider=eager, planned_files=7
+
+query PI
+SELECT date_trunc('hour', pickup_at) AS hour, COUNT(*) AS trips FROM taxi
+GROUP BY hour ORDER BY hour NULLS FIRST LIMIT 3
+----
+2024-01-08T00:00:00 1220
+2024-01-08T01:00:00 1188
+2024-01-08T02:00:00 1183
+
+# Trips that start the second another trip ends, as a sort-merge join. Only
+# `b`'s join key is the sort column. `prefer_existing_sort` keeps an existing
+# order through the hash repartition instead of sorting again after it.
+statement ok
+SET datafusion.optimizer.prefer_hash_join = false
+
+statement ok
+SET datafusion.optimizer.prefer_existing_sort = true
+
+query TT
+EXPLAIN SELECT COUNT(*) FROM taxi a JOIN taxi b ON a.dropoff_at = b.pickup_at
+----
+physical_plan
+01)ProjectionExec: expr=[count(Int64(1))@0 as count(*)]
+02)--AggregateExec: mode=Final, gby=[], aggr=[count(Int64(1))]
+03)----CoalescePartitionsExec
+04)------AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
+05)--------SortMergeJoinExec: join_type=Inner, on=[(dropoff_at@0, pickup_at@0)], projection=[]
+06)----------SortExec: expr=[dropoff_at@0 ASC], preserve_partitioning=[true]
+07)------------RepartitionExec: partitioning=Hash([dropoff_at@0], 7), input_partitions=7
+08)--------------DataSourceExec: format=iceberg, projection=[dropoff_at], provider=eager, planned_files=7
+09)----------SortExec: expr=[pickup_at@0 ASC], preserve_partitioning=[true]
+10)------------RepartitionExec: partitioning=Hash([pickup_at@0], 7), input_partitions=7
+11)--------------DataSourceExec: format=iceberg, projection=[pickup_at], provider=eager, planned_files=7
+
+query I
+SELECT COUNT(*) FROM taxi a JOIN taxi b ON a.dropoff_at = b.pickup_at
+----
+57472
+
+statement ok
+RESET datafusion.optimizer.prefer_hash_join
+
+statement ok
+RESET datafusion.optimizer.prefer_existing_sort
+
+# With fewer target partitions than files, some partitions read two files.
+# The plan reads like the first query's, since EXPLAIN shows how many files
+# the scan plans but not how it groups them into its four partitions.
+statement ok
+SET datafusion.execution.target_partitions = 4
+
+query TT
+EXPLAIN SELECT pickup_at, trip_distance, total_amount FROM taxi
+ORDER BY pickup_at NULLS FIRST LIMIT 5
+----
+physical_plan
+01)SortPreservingMergeExec: [pickup_at@0 ASC], fetch=5
+02)--SortExec: TopK(fetch=5), expr=[pickup_at@0 ASC], preserve_partitioning=[true]
+03)----DataSourceExec: format=iceberg, projection=[pickup_at, trip_distance, total_amount], provider=eager, planned_files=7

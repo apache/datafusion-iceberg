@@ -29,7 +29,10 @@ use iceberg::spec::{
     UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
-use iceberg_datafusion::IcebergCatalogProvider;
+use iceberg_datafusion::{
+    IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProvider,
+};
+use iceberg_datafusion_test_tools::{FixtureTable, create_taxi_table};
 use indicatif::ProgressBar;
 
 use crate::engine::{DatafusionCatalogConfig, EngineRunner, run_slt_with_runner};
@@ -40,6 +43,8 @@ const TEST_MASTER_KEY_ID: &str = "test-master-key";
 pub struct DataFusionEngine {
     test_data_path: PathBuf,
     session_context: SessionContext,
+    /// Keeps the files of the `taxi` table.
+    _taxi: FixtureTable,
 }
 
 #[async_trait::async_trait]
@@ -67,17 +72,29 @@ impl DataFusionEngine {
     pub async fn new(catalog_config: Option<DatafusionCatalogConfig>) -> Result<Self> {
         let session_config = SessionConfig::new()
             .with_target_partitions(4)
-            .with_information_schema(true);
+            .with_information_schema(true)
+            .with_option_extension(IcebergDataFusionConfig::default());
         let ctx = SessionContext::new_with_config(session_config);
         ctx.register_catalog(
             "default",
             Self::create_catalog(catalog_config.as_ref()).await?,
         );
+        let taxi = Self::register_taxi_table(&ctx).await?;
 
         Ok(Self {
             test_data_path: PathBuf::from("testdata"),
             session_context: ctx,
+            _taxi: taxi,
         })
+    }
+
+    /// Registers the test tools' Taxi table as `taxi`, in DataFusion's default
+    /// catalog, as a detached table.
+    async fn register_taxi_table(ctx: &SessionContext) -> anyhow::Result<FixtureTable> {
+        let taxi = create_taxi_table().await?;
+        let provider = IcebergTableProvider::from_table(taxi.table().clone(), None)?;
+        ctx.register_table("taxi", Arc::new(provider))?;
+        Ok(taxi)
     }
 
     async fn create_catalog(
