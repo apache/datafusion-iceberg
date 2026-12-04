@@ -26,6 +26,7 @@ mod metadata_tables;
 mod page_index;
 mod plan_nodes;
 mod projection_pushdown;
+mod runtime;
 mod scan_metrics;
 mod schema_evolution;
 mod statistics;

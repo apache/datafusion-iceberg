@@ -98,6 +98,23 @@ The workspace uses a pinned `iceberg-rust` Git revision. Applications that
 also depend on Iceberg crates should use the same revision shown in
 [`Cargo.toml`](Cargo.toml) so Cargo uses one Iceberg crate source.
 
+## Scan runtime configuration
+
+Use `IcebergTableProviderOptions { runtime: Some(runtime) }` to override the
+Iceberg runtime used by scans. Install these options with:
+
+- `IcebergTableProvider::with_options` for a directly registered table;
+- `with_table_options` on the live or static catalog builder;
+- `IcebergTableProviderFactory::with_table_options` for SQL external tables.
+
+Eager discovery is polled on the configured I/O runtime, and readers receive its
+I/O and CPU handles. Dropping scan planning cancels its spawned discovery future.
+Catalog/metadata lookup and consumption of lazy discovery streams stay on the
+caller. This setting does not move all query execution onto the Iceberg runtime,
+and does not change write behavior. Keep the underlying Tokio runtimes alive
+while using the provider. Without an override, existing runtime behavior is
+unchanged.
+
 ## Development
 
 The repository's [`rust-toolchain.toml`](rust-toolchain.toml) selects the Rust
