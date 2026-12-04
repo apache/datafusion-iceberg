@@ -15,8 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Each query looks its tables up in the catalog afresh, so it sees changes
-//! other clients made to a table's schema after the catalog was registered.
+//! Each query looks its tables up in the catalog afresh, so it sees the tables
+//! other clients created or dropped, and the changes they made to a table's
+//! schema, after the catalog was registered.
 
 #[cfg(test)]
 mod tests {
@@ -25,7 +26,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::util::pretty::pretty_format_batches;
-    use datafusion::prelude::SessionContext;
+    use datafusion::prelude::{SessionConfig, SessionContext};
     use iceberg::spec::{PrimitiveType, Type};
     use iceberg::transaction::{
         AddColumn, ApplyTransactionAction, Transaction, UpdateSchemaAction,
@@ -54,7 +55,9 @@ mod tests {
 
     impl Session {
         async fn new(fixtures: &FixtureCatalog) -> Result<Self> {
-            let ctx = SessionContext::new();
+            let ctx = SessionContext::new_with_config(
+                SessionConfig::new().with_information_schema(true),
+            );
             let provider = IcebergCatalogProvider::catalog_builder(fixtures.catalog())
                 .build()
                 .await?;
@@ -68,8 +71,8 @@ mod tests {
         }
     }
 
-    /// Another client of the catalog, changing table `ns.t` as another engine
-    /// would, without the session knowing.
+    /// Another client of the catalog, changing it as another engine would,
+    /// without the session knowing.
     struct OtherClient {
         fixtures: FixtureCatalog,
     }
@@ -87,6 +90,12 @@ mod tests {
                 .apply(tx)?
                 .commit(catalog.as_ref())
                 .await?;
+            Ok(())
+        }
+
+        async fn drop_namespace(&self, name: &str) -> Result<()> {
+            let namespace = NamespaceIdent::new(name.to_string());
+            self.fixtures.catalog().drop_namespace(&namespace).await?;
             Ok(())
         }
 
@@ -182,6 +191,166 @@ mod tests {
     | 1     |
     +-------+
     ");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn uses_a_table_another_client_created() -> Result<()> {
+        let (session, other_client) = setup().await?;
+        other_client
+            .sql("CREATE TABLE c.ns.t (id INT NOT NULL)")
+            .await?;
+        other_client.sql("INSERT INTO c.ns.t VALUES (1)").await?;
+
+        session.sql("INSERT INTO c.ns.t VALUES (2)").await?;
+        let rows = session.sql("SELECT * FROM c.ns.t ORDER BY id").await?;
+        insta::assert_snapshot!(rows, @r"
+    +----+
+    | id |
+    +----+
+    | 1  |
+    | 2  |
+    +----+
+    ");
+        let snapshots = session
+            .sql("SELECT count(*) AS snapshots FROM c.ns.\"t$snapshots\"")
+            .await?;
+        insta::assert_snapshot!(snapshots, @r"
+    +-----------+
+    | snapshots |
+    +-----------+
+    | 2         |
+    +-----------+
+    ");
+        let error = session
+            .sql("CREATE TABLE c.ns.t (id INT NOT NULL)")
+            .await
+            .unwrap_err();
+        insta::assert_snapshot!(error.to_string(), @"Execution error: Table 'c.ns.t' already exists");
+        session
+            .sql("CREATE TABLE IF NOT EXISTS c.ns.t (id INT NOT NULL)")
+            .await?;
+
+        Ok(())
+    }
+
+    /// `DROP TABLE` looks the table up, then deregisters it and reports success
+    /// whatever deregistering returned, so the drop has to find the table in
+    /// the catalog too or it would drop nothing.
+    #[tokio::test]
+    async fn drops_a_table_another_client_created() -> Result<()> {
+        let (session, other_client) = setup().await?;
+        other_client
+            .sql("CREATE TABLE c.ns.t (id INT NOT NULL)")
+            .await?;
+
+        session.sql("DROP TABLE c.ns.t").await?;
+        let error = other_client.sql("SELECT * FROM c.ns.t").await.unwrap_err();
+        insta::assert_snapshot!(error.to_string(), @"Error during planning: table 'c.ns.t' not found");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forgets_a_table_another_client_dropped() -> Result<()> {
+        let (session, other_client) = setup().await?;
+        session
+            .sql("CREATE TABLE c.ns.kept (id INT NOT NULL)")
+            .await?;
+        session
+            .sql("CREATE TABLE c.ns.dropped (id INT NOT NULL)")
+            .await?;
+        session.sql("INSERT INTO c.ns.dropped VALUES (1)").await?;
+        other_client.sql("DROP TABLE c.ns.dropped").await?;
+
+        // Listing columns looks up every listed table, `dropped` included.
+        let columns = session
+            .sql(
+                "SELECT table_name, column_name, data_type \
+                 FROM information_schema.columns \
+                 WHERE table_schema = 'ns' AND table_name NOT LIKE '%$%' \
+                 ORDER BY table_name, column_name",
+            )
+            .await?;
+        insta::assert_snapshot!(columns, @r"
+    +------------+-------------+-----------+
+    | table_name | column_name | data_type |
+    +------------+-------------+-----------+
+    | kept       | id          | Int32     |
+    +------------+-------------+-----------+
+    ");
+        let error = session.sql("SELECT * FROM c.ns.dropped").await.unwrap_err();
+        insta::assert_snapshot!(error.to_string(), @"Error during planning: table 'c.ns.dropped' not found");
+        let error = session.sql("DROP TABLE c.ns.dropped").await.unwrap_err();
+        insta::assert_snapshot!(error.to_string(), @"Execution error: Table 'c.ns.dropped' doesn't exist.");
+        session.sql("DROP TABLE IF EXISTS c.ns.dropped").await?;
+
+        session
+            .sql("CREATE TABLE c.ns.dropped (id INT NOT NULL)")
+            .await?;
+        let rows = session
+            .sql("SELECT count(*) AS n FROM c.ns.dropped")
+            .await?;
+        insta::assert_snapshot!(rows, @r"
+    +---+
+    | n |
+    +---+
+    | 0 |
+    +---+
+    ");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn forgets_a_namespace_another_client_dropped() -> Result<()> {
+        let (session, other_client) = setup().await?;
+        session.sql("CREATE TABLE c.ns.t (id INT NOT NULL)").await?;
+        other_client.sql("DROP TABLE c.ns.t").await?;
+        other_client.drop_namespace("ns").await?;
+
+        let error = session.sql("SELECT * FROM c.ns.t").await.unwrap_err();
+        insta::assert_snapshot!(error.to_string(), @"Error during planning: table 'c.ns.t' not found");
+        let tables = session
+            .sql("SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = 'ns'")
+            .await?;
+        insta::assert_snapshot!(tables, @"
+        +---+
+        | n |
+        +---+
+        | 0 |
+        +---+
+        ");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn refuses_to_create_a_table_named_like_a_metadata_table() -> Result<()> {
+        let (session, _) = setup().await?;
+
+        let error = session
+            .sql("CREATE TABLE c.ns.\"t$snapshots\" (id INT NOT NULL)")
+            .await
+            .unwrap_err();
+        insta::assert_snapshot!(error.to_string(), @"Error during planning: Iceberg table name t$snapshots can't contain '$', which marks a metadata table");
+
+        Ok(())
+    }
+
+    /// The catalog has no table named `t$snapshots`, and `DROP TABLE` reports
+    /// success when deregistering finds nothing, so this must be refused.
+    #[tokio::test]
+    async fn refuses_to_drop_a_metadata_table() -> Result<()> {
+        let (session, _) = setup().await?;
+        session.sql("CREATE TABLE c.ns.t (id INT NOT NULL)").await?;
+
+        let error = session
+            .sql("DROP TABLE c.ns.\"t$snapshots\"")
+            .await
+            .unwrap_err();
+        insta::assert_snapshot!(error.to_string(), @"Execution error: Table 'c.ns.t$snapshots' doesn't exist.");
 
         Ok(())
     }
