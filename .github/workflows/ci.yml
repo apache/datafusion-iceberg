@@ -64,6 +64,9 @@ jobs:
           components: clippy
           cache: "true"
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      # Ensure the library builds without DataFusion features unified in by
+      # workspace dev-dependencies or tooling crates.
+      - run: cargo check --locked -p iceberg-datafusion --lib
 
   test:
     name: Test
