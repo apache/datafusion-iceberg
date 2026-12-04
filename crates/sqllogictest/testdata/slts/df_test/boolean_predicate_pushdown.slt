@@ -103,6 +103,46 @@ SELECT * FROM default.default.test_boolean_table WHERE is_active = true OR id = 
 3 true Premium member
 5 true Verified account
 
+# Verify bare boolean column as OR operand is pushed down (issue 145)
+query TT
+EXPLAIN SELECT * FROM default.default.test_boolean_table WHERE is_active OR id = 6
+----
+logical_plan
+01)Filter: default.default.test_boolean_table.is_active OR default.default.test_boolean_table.id = Int32(6)
+02)--TableScan: default.default.test_boolean_table projection=[id, is_active, description], partial_filters=[default.default.test_boolean_table.is_active OR default.default.test_boolean_table.id = Int32(6)]
+physical_plan
+01)FilterExec: is_active@1 OR id@0 = 6
+02)--CooperativeExec
+03)----DataSourceExec: format=iceberg, projection=[id, is_active, description], provider=lazy, predicate=(is_active = true) OR (id = 6)
+
+# Row 6 has is_active = NULL and id = 6, so NULL OR true = true
+query ITT rowsort
+SELECT * FROM default.default.test_boolean_table WHERE is_active OR id = 6
+----
+1 true Active user
+3 true Premium member
+5 true Verified account
+6 NULL Pending verification
+
+# Verify bare boolean column in a nested AND inside OR is pushed down (issue 145)
+query TT
+EXPLAIN SELECT * FROM default.default.test_boolean_table WHERE (is_active AND id > 2) OR id = 2
+----
+logical_plan
+01)Filter: default.default.test_boolean_table.is_active AND default.default.test_boolean_table.id > Int32(2) OR default.default.test_boolean_table.id = Int32(2)
+02)--TableScan: default.default.test_boolean_table projection=[id, is_active, description], partial_filters=[default.default.test_boolean_table.is_active AND default.default.test_boolean_table.id > Int32(2) OR default.default.test_boolean_table.id = Int32(2)]
+physical_plan
+01)FilterExec: is_active@1 AND id@0 > 2 OR id@0 = 2
+02)--CooperativeExec
+03)----DataSourceExec: format=iceberg, projection=[id, is_active, description], provider=lazy, predicate=((is_active = true) AND (id > 2)) OR (id = 2)
+
+query ITT rowsort
+SELECT * FROM default.default.test_boolean_table WHERE (is_active AND id > 2) OR id = 2
+----
+2 false Inactive user
+3 true Premium member
+5 true Verified account
+
 # Test IS NULL on boolean column
 query ITT
 SELECT * FROM default.default.test_boolean_table WHERE is_active IS NULL
