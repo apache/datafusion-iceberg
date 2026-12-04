@@ -17,7 +17,7 @@
 
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::stats::Precision;
-use datafusion::common::{Result, Statistics, exec_err};
+use datafusion::common::{HashMap, Result, Statistics, exec_err};
 use datafusion::physical_plan::Partitioning;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -27,15 +27,21 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
+use super::statistics::column_statistics;
 
 /// Files discovered before execution, in groups that each become one output
 /// partition. Group order and empty groups are retained.
 /// Row counts sum the retained file record counts. The sum is exact when every
 /// task reads a whole file with no row predicate and no deletes, and an upper
-/// bound otherwise.
+/// bound otherwise. Optional file column metrics are aggregated for the requested
+/// assignment only when every task reads all records. Snapshot NDVs are available
+/// only on the complete provider produced by discovery, not reconstructed groups.
 #[derive(Debug)]
 pub struct EagerFileScanTaskProvider {
     file_scan_tasks: Vec<Vec<FileScanTask>>,
+    // Snapshot NDVs are not additive. Only discovery of the complete snapshot
+    // installs these; reconstruction from assigned groups intentionally omits them.
+    pub(super) snapshot_ndvs: HashMap<i32, usize>,
 }
 
 impl EagerFileScanTaskProvider {
@@ -50,7 +56,10 @@ impl EagerFileScanTaskProvider {
                 "An Iceberg task provider requires at least one file group"
             );
         }
-        Ok(Self { file_scan_tasks })
+        Ok(Self {
+            file_scan_tasks,
+            snapshot_ndvs: HashMap::new(),
+        })
     }
 
     /// All file tasks, in partition order and then group order.
@@ -99,16 +108,50 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
         let rows = groups.iter().flatten().try_fold(0_usize, |rows, task| {
             rows.checked_add(usize::try_from(task.record_count()?).ok()?)
         });
+        let whole_files = groups.iter().flatten().all(returns_every_record);
         // Predicates and deletes may reduce a positive count, but cannot add rows.
         let num_rows = match rows {
             Some(0) => Precision::Exact(0),
-            Some(rows) if groups.iter().flatten().all(returns_every_record) => {
-                Precision::Exact(rows)
-            }
+            Some(rows) if whole_files => Precision::Exact(rows),
             Some(rows) => Precision::Inexact(rows),
             None => Precision::Absent,
         };
-        Ok(Statistics::new_unknown(schema).with_num_rows(num_rows))
+        let mut statistics = Statistics::new_unknown(schema).with_num_rows(num_rows);
+        // File metrics describe whole files, not the rows left by a predicate,
+        // delete file or split. Keep those scans' column statistics unknown.
+        if whole_files {
+            statistics.column_statistics =
+                column_statistics(groups.iter().flatten(), schema);
+            // A snapshot NDV belongs to the whole scan. A single partition can
+            // use it only when that partition is the whole assignment.
+            if !self.snapshot_ndvs.is_empty()
+                && (partition.is_none() || self.groups().len() == 1)
+                && let Some(task) = self.tasks().next()
+            {
+                for (field, column) in schema
+                    .fields()
+                    .iter()
+                    .zip(&mut statistics.column_statistics)
+                {
+                    if let Some(ndv) = task
+                        .schema()
+                        .field_id_by_name(field.name())
+                        .and_then(|id| self.snapshot_ndvs.get(&id))
+                    {
+                        column.distinct_count = Precision::Inexact(*ndv);
+                    }
+                }
+            }
+            if !statistics.column_statistics.is_empty() {
+                statistics.total_byte_size = statistics
+                    .column_statistics
+                    .iter()
+                    .fold(Precision::Exact(0), |total, column| {
+                        total.add(&column.byte_size)
+                    });
+            }
+        }
+        Ok(statistics)
     }
 
     fn fmt_as(&self, f: &mut Formatter) -> std::fmt::Result {
