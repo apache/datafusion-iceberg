@@ -1,0 +1,251 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Filters on float columns return the rows DataFusion returns for the same data
+# in memory. DataFusion treats -0.0 as equal to 0.0, and compares NaN by its bits:
+# NaN is greater than any number, and NaN with the sign bit set (-NaN) is less.
+# Iceberg orders -0.0 before 0.0 and matches NaN only with IS NAN, so pushdown
+# must not skip files that hold matching zeros or NaN.
+
+statement ok
+CREATE TABLE default.default.test_float_table (id INT NOT NULL, x DOUBLE, y REAL)
+
+# One data file per INSERT. Rows 3 and 9 hold NaN in files whose bounds are
+# 0.5 and 3.0.
+query I
+INSERT INTO default.default.test_float_table VALUES (1, CAST('NaN' AS DOUBLE), CAST('NaN' AS REAL))
+----
+1
+
+query I
+INSERT INTO default.default.test_float_table VALUES (2, 0.5, 0.5), (3, CAST('NaN' AS DOUBLE), CAST('NaN' AS REAL))
+----
+2
+
+query I
+INSERT INTO default.default.test_float_table VALUES (4, 2.0, 2.0)
+----
+1
+
+query I
+INSERT INTO default.default.test_float_table VALUES (5, CAST('-0.0' AS DOUBLE), CAST('-0.0' AS REAL))
+----
+1
+
+query I
+INSERT INTO default.default.test_float_table VALUES (6, 0.0, 0.0)
+----
+1
+
+query I
+INSERT INTO default.default.test_float_table VALUES (7, -1.0, -1.0), (8, NULL, NULL)
+----
+2
+
+query I
+INSERT INTO default.default.test_float_table VALUES (9, -CAST('NaN' AS DOUBLE), -CAST('NaN' AS REAL)), (10, 3.0, 3.0)
+----
+2
+
+# DataFusion's NaN rules, which `float_comparison` in predicate.rs follows: row 9
+# holds -NaN, which is less than any number and not equal to NaN.
+# apache/datafusion#26091 proposes making every NaN equal and greater than any
+# number. If this fails after a DataFusion upgrade, follow the TODO on
+# `float_comparison`, and take the expected rows below from DataFusion again.
+query BBB
+SELECT x < 1.0, x = CAST('NaN' AS DOUBLE), x > -1.0 FROM default.default.test_float_table WHERE id = 9
+----
+true false false
+
+# The pushed-down predicate keeps the files that hold NaN
+query TT
+EXPLAIN SELECT id FROM default.default.test_float_table WHERE x > 2.0
+----
+logical_plan
+01)Projection: default.default.test_float_table.id
+02)--Filter: default.default.test_float_table.x > Float64(2)
+03)----TableScan: default.default.test_float_table projection=[id, x], partial_filters=[default.default.test_float_table.x > Float64(2)]
+physical_plan
+01)FilterExec: x@1 > 2, projection=[id@0]
+02)--CooperativeExec
+03)----DataSourceExec: format=iceberg, projection=[id, x], provider=lazy, predicate=(x > 2) OR (x IS NAN)
+
+# A number
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x = 2.0
+----
+4
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x != 2.0
+----
+1, 2, 3, 5, 6, 7, 9, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x < 2.0
+----
+2, 5, 6, 7, 9
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x <= 2.0
+----
+2, 4, 5, 6, 7, 9
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x > 2.0
+----
+1, 3, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x >= 2.0
+----
+1, 3, 4, 10
+
+# A zero, which stands for both -0.0 and 0.0
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x = 0.0
+----
+5, 6
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x != 0.0
+----
+1, 2, 3, 4, 7, 9, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x < 0.0
+----
+7, 9
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x <= -0.0
+----
+5, 6, 7, 9
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x > 0.0
+----
+1, 2, 3, 4, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x >= 0.0
+----
+1, 2, 3, 4, 5, 6, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x = -0.0
+----
+5, 6
+
+# NaN
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x = CAST('NaN' AS DOUBLE)
+----
+1, 3
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x != CAST('NaN' AS DOUBLE)
+----
+2, 4, 5, 6, 7, 9, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x < CAST('NaN' AS DOUBLE)
+----
+2, 4, 5, 6, 7, 9, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x <= CAST('NaN' AS DOUBLE)
+----
+1, 2, 3, 4, 5, 6, 7, 9, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x > CAST('NaN' AS DOUBLE)
+----
+NULL
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x >= CAST('NaN' AS DOUBLE)
+----
+1, 3
+
+# -NaN
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x = -CAST('NaN' AS DOUBLE)
+----
+9
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x != -CAST('NaN' AS DOUBLE)
+----
+1, 2, 3, 4, 5, 6, 7, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x < -CAST('NaN' AS DOUBLE)
+----
+NULL
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x <= -CAST('NaN' AS DOUBLE)
+----
+9
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x > -CAST('NaN' AS DOUBLE)
+----
+1, 2, 3, 4, 5, 6, 7, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x >= -CAST('NaN' AS DOUBLE)
+----
+1, 2, 3, 4, 5, 6, 7, 9, 10
+
+# IN lists
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x IN (0.0, 2.0)
+----
+4, 5, 6
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x IN (CAST('NaN' AS DOUBLE), 0.5)
+----
+1, 2, 3
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x NOT IN (0.0, 2.0)
+----
+1, 2, 3, 7, 9, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE x NOT IN (CAST('NaN' AS DOUBLE))
+----
+2, 4, 5, 6, 7, 9, 10
+
+# A REAL column
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE y > CAST(1 AS REAL)
+----
+1, 3, 4, 10
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE y < CAST(1 AS REAL)
+----
+2, 5, 6, 7, 9
+
+query T
+SELECT string_agg(CAST(id AS VARCHAR), ', ' ORDER BY id) FROM default.default.test_float_table WHERE y = CAST(0 AS REAL)
+----
+5, 6
