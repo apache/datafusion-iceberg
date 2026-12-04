@@ -67,9 +67,9 @@ let (plan, batches) = IcebergTestHarness::builder()
     .await?;
 ```
 
-The harness doesn't depend on `iceberg-datafusion`, so each test hands it the `ICEBERG` table factory with `with_iceberg_table_factory(..)`. `with_table` registers a table under its name with `CREATE EXTERNAL TABLE`, so it's read through `IcebergStaticTableProvider`. For metadata tables or the catalog-backed provider, also register `IcebergCatalogProvider::try_new(table.catalog())` with `with_catalog(..)`. Other builder methods: `with_session_extension`, `with_config_option`, `with_table_option`, `with_metadata` and `configure_session`.
+The harness doesn't depend on `iceberg-datafusion`, so each test hands it the `ICEBERG` table factory with `with_iceberg_table_factory(..)`. `with_table` registers a table under its name with `CREATE EXTERNAL TABLE`, so it uses a detached `IcebergTableProvider`. For metadata tables or the catalog-backed provider, also register a catalog built with `IcebergCatalogProvider::catalog_builder(table.catalog())` with `with_catalog(..)`. Other builder methods: `with_session_extension`, `with_config_option`, `with_table_option`, `with_metadata` and `configure_session`.
 
-Integration tests live in `crates/datafusion/tests/`, one file per area (`filter_pushdown.rs`, `insert_into.rs`, `metadata_tables.rs`, `schema_evolution.rs`, ...); add a test to the file for what it tests rather than starting a catch-all. There's no shared test module: put setup in the harness or the test tools if many tests need it, and otherwise inline it. Tests of the catalog provider itself build their `SessionContext` directly and register `IcebergCatalogProvider::try_new(fixtures.catalog())` in it.
+Integration tests live in `crates/datafusion/tests/`, one file per area (`filter_pushdown.rs`, `insert_into.rs`, `metadata_tables.rs`, `schema_evolution.rs`, ...); add a test to the file for what it tests rather than starting a catch-all. There's no shared test module: put setup in the harness or the test tools if many tests need it, and otherwise inline it. Tests of the catalog provider itself build their `SessionContext` directly and register a catalog built with `IcebergCatalogProvider::catalog_builder(fixtures.catalog())` in it.
 
 The playground config holds `[[catalogs]]` entries with `name`, `type` (`rest` or `memory`), and a `[catalogs.config]` table of string properties.
 
@@ -77,36 +77,36 @@ The playground config holds `[[catalogs]]` entries with `name`, `type` (`rest` o
 
 ### Catalog → schema → table
 
-`IcebergCatalogProvider` wraps an `iceberg::Catalog` and builds one `IcebergSchemaProvider` per namespace, each holding an `IcebergCatalogTableProvider` per table. Namespaces and tables are listed once, at construction, and are never refreshed. Tables created by other clients after that point are invisible.
+`IcebergCatalogProvider::catalog_builder(client)` discovers namespaces and table names at construction. `with_fixed_tables` supplies the names locally and allows appends with fixed membership. `static_builder()` accepts detached tables and historical snapshots and builds a read-only catalog synchronously.
 
 - Names like `<table>$snapshots`, `$manifests`, and `$history` resolve to `IcebergMetadataTableProvider`.
 - SQL `CREATE TABLE` and `DROP TABLE` reach the *synchronous* `SchemaProvider::register_table` and `deregister_table` methods, which call the async catalog through `spawn_blocking` + `block_on`. `register_table` rejects input tables that contain rows, so CTAS isn't supported. It auto-assigns field IDs and uses format V2 unless the schema needs V3.
 
 ### Table providers (`table_provider/`)
 
-- **`IcebergCatalogTableProvider`**: catalog-backed. It caches the Arrow schema at construction but reloads table metadata from the catalog on every `scan` and `insert_into`. INSERT supports append only.
-- **`IcebergStaticTableProvider`**: wraps a fixed `Table`, optionally pinned to a snapshot id for time travel. Read-only.
+- `IcebergTableProvider` has a single scan implementation. A live source holds a catalog and table identifier, refreshes metadata for each scan and append, and keeps the Arrow schema resolved during planning. A detached source holds a read-only table with an optional snapshot ID.
 - **`IcebergTableProviderFactory`**: handles `CREATE EXTERNAL TABLE t STORED AS ICEBERG LOCATION '<metadata.json>'` and produces a static provider. Bare names get the `default` namespace. Schema, partition, and order clauses are rejected.
 
 ### Read path and filter pushdown
 
-`IcebergDataSource` converts the projection to column names and the filters to a single Iceberg `Predicate` (`read/predicate.rs`). It applies `limit` in-stream, has one output partition, and delegates the actual read to iceberg's `TableScan::to_arrow()`.
+`FileScanTaskProviderBuilder` converts the projection to column names and the filters to a single Iceberg `Predicate` (`read/predicate.rs`). Lazy discovery advertises the session's target partition count and shares one discovery stream per execution. In a parallel lazy scan, a producer sends planned file tasks to one unbounded Flume queue. Each partition takes a receiver on first poll; a late reader can claim remaining tasks without restarting discovery. A single-partition scan reads directly without a queue. Use DataFusion's `reset_plan_states` to run the same parallel scan again; partition-open order is not an execution boundary. `IcebergDataSource` reads tasks with a shared `ArrowReader` and applies fetch per partition. Eager planning still collects tasks into round-robin groups.
 
-Both providers report every filter as `Inexact`, so DataFusion re-applies the original filters after the scan. The pushed-down predicate therefore only has to be *implied by* the original filter. It may match extra rows but must never drop a row that matches. Unconvertible parts are dropped: an `AND` keeps whichever side converted, while an `OR` needs both sides. Preserve this soundness rule when extending `predicate.rs`; for example, it is why casts and some NaN arithmetic are deliberately not pushed down. Removing a cast is left to DataFusion's simplifier (`unwrap_cast_in_comparison`), which rewrites a comparison only when the result doesn't change.
+The base table provider reports every filter as `Inexact`, so DataFusion re-applies the original filters after the scan. The pushed-down predicate therefore only has to be *implied by* the original filter. It may match extra rows but must never drop a row that matches. Unconvertible parts are dropped: an `AND` keeps whichever side converted, while an `OR` needs both sides. Preserve this soundness rule when extending `predicate.rs`; for example, it is why casts and some NaN arithmetic are deliberately not pushed down. Removing a cast is left to DataFusion's simplifier (`unwrap_cast_in_comparison`), which rewrites a comparison only when the result doesn't change.
 
-### Write path (`IcebergCatalogTableProvider::insert_into`)
+### Write path (`IcebergTableProvider::insert_into`)
 
 ```
 input
- → project_with_partition  partitioned tables only: appends a `_partition` struct column computed by `PartitionExpr`
- → repartition             hash on `_partition` for identity/bucket transforms, otherwise round-robin; uses session target_partitions
- → sort_by_partition       only when table property `write.datafusion.fanout.enabled` is false (default: true)
+ → project_with_partition  partitioned tables only: appends a `_partition` struct column computed by `PartitionExpr`; `IcebergWriteExec::try_new` rejects a partitioned write without it
+ → repartition             hash on `_partition` for identity/bucket transforms, otherwise round-robin; uses session target_partitions. Currently removed by the optimizer, since IcebergWriteExec doesn't require it
+ → (optimizer) sort        on `_partition` in each write task: IcebergWriteExec requires it for partitioned tables when table property `write.datafusion.fanout.enabled` is false (default: true)
  → IcebergWriteExec        per partition: `TaskWriter` writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
  → CoalescePartitionsExec
- → IcebergCommitExec       single partition: one `fast_append` transaction; outputs a `count` row
+ → DataSinkExec            single partition, with an `IcebergCommitSink`: one `fast_append` transaction; outputs a `count` row
 ```
 
-- **`TaskWriter`** picks one of three writers: `UnpartitionedWriter`; `FanoutWriter` (accepts unsorted input, keeps many files open); or `ClusteredWriter` (requires sorted input, which is why the sort step exists).
+- **`TaskWriter`** picks one of three writers: `UnpartitionedWriter`; `FanoutWriter` (accepts unsorted input, keeps many files open); or `ClusteredWriter` (requires sorted input, which is why `IcebergWriteExec` requires a sort without fanout).
+- **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
 - **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.
 

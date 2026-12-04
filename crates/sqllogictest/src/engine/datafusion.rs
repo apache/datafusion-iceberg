@@ -109,7 +109,9 @@ impl DataFusionEngine {
         Self::create_encrypted_table(&catalog, &namespace).await?;
 
         Ok(Arc::new(
-            IcebergCatalogProvider::try_new(Arc::new(catalog)).await?,
+            IcebergCatalogProvider::catalog_builder(Arc::new(catalog))
+                .build()
+                .await?,
         ))
     }
 

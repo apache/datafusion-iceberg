@@ -30,6 +30,7 @@ use datafusion::arrow::compute::{
 use datafusion::arrow::datatypes::{DataType, Int64Type};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::TableProvider;
+use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::context::SessionContext;
 use datafusion::physical_plan::ExecutionPlan;
@@ -43,9 +44,9 @@ use iceberg_datafusion::metadata::{
 use iceberg_datafusion::read::{
     FileScanTaskProviderBuilder, IcebergDataSource, LazyFileScanTaskProvider,
 };
-use iceberg_datafusion::write::{IcebergCommitExec, IcebergWriteExec};
+use iceberg_datafusion::write::{IcebergCommitSink, IcebergWriteExec};
 use iceberg_datafusion::{
-    IcebergCatalogProvider, IcebergCatalogTableProvider, IcebergStaticTableProvider,
+    IcebergCatalogProvider, IcebergTableProvider, IcebergTableSource,
 };
 use iceberg_datafusion_test_tools::FixtureCatalog;
 
@@ -107,7 +108,7 @@ async fn run_source(
     ctx: &SessionContext,
 ) -> Result<String, Box<dyn Error>> {
     let exec = DataSourceExec::from_data_source(source.clone());
-    run(exec.as_ref(), ctx).await
+    run(&CoalescePartitionsExec::new(exec), ctx).await
 }
 
 /// Returns the first node of type `T` in `plan`, depth first.
@@ -134,23 +135,29 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
     let provider = ctx
         .table_provider("catalog.test_plan_nodes.my_table")
         .await?;
     let provider = provider
-        .downcast_ref::<IcebergCatalogTableProvider>()
-        .expect("a catalog-backed provider");
-    assert_eq!(provider.table_ident(), &ident);
-    assert!(Arc::ptr_eq(provider.catalog(), &client));
-    let rebuilt = IcebergCatalogTableProvider::try_new(
-        provider.catalog().clone(),
-        provider.table_ident().namespace().clone(),
-        provider.table_ident().name(),
-    )
-    .await?;
-    assert_eq!(rebuilt.table_ident(), &ident);
+        .downcast_ref::<IcebergTableProvider>()
+        .expect("an Iceberg base table");
+    let IcebergTableSource::Catalog {
+        catalog,
+        ident: loaded_ident,
+    } = provider.source()
+    else {
+        panic!("expected a live Iceberg table");
+    };
+    assert_eq!(loaded_ident, &ident);
+    assert!(Arc::ptr_eq(catalog, &client));
+    let rebuilt =
+        IcebergTableProvider::from_catalog(catalog.clone(), loaded_ident.clone()).await?;
     assert_eq!(rebuilt.schema(), provider.schema());
 
     // Write path: a commit above a write, both holding the table, and the
@@ -164,20 +171,24 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
         .create_physical_plan()
         .await?;
     let commit = insert
-        .downcast_ref::<IcebergCommitExec>()
+        .downcast_ref::<DataSinkExec>()
+        .and_then(|exec| exec.sink().downcast_ref::<IcebergCommitSink>())
         .expect("the insert plan is rooted at a commit");
     assert_eq!(commit.table().identifier(), &ident);
     assert!(Arc::ptr_eq(commit.catalog(), &client));
     let write = find_node::<IcebergWriteExec>(&insert).expect("a write below the commit");
     assert_eq!(write.table().identifier(), &ident);
-    let rebuilt_write: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriteExec::new(
+    let rebuilt_write: Arc<dyn ExecutionPlan> = Arc::new(IcebergWriteExec::try_new(
         write.table().clone(),
         write.children()[0].clone(),
-    ));
-    let rebuilt_commit = IcebergCommitExec::new(
-        commit.table().clone(),
-        commit.catalog().clone(),
+    )?);
+    let rebuilt_commit = DataSinkExec::new(
         Arc::new(CoalescePartitionsExec::new(rebuilt_write)),
+        Arc::new(IcebergCommitSink::new(
+            commit.table().clone(),
+            commit.catalog().clone(),
+        )),
+        None,
     );
     insta::assert_snapshot!(&run(&rebuilt_commit, &ctx).await?, @r#"
         +-------+
@@ -190,10 +201,33 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     // returns the same rows.
     let table = client.load_table(&ident).await?;
     let snapshot_id = table.metadata().current_snapshot_id().unwrap();
-    let pinned =
-        IcebergStaticTableProvider::try_new_from_table_snapshot(table, snapshot_id)?;
-    assert_eq!(pinned.snapshot_id(), Some(snapshot_id));
-    ctx.register_table("pinned", Arc::new(pinned.clone()))?;
+    let archive = IcebergCatalogProvider::static_builder()
+        .add_snapshot(table, snapshot_id)
+        .build()?;
+    ctx.register_catalog("archive", Arc::new(archive));
+    let registered = ctx
+        .table_provider("archive.test_plan_nodes.my_table")
+        .await?;
+    let pinned = registered.downcast_ref::<IcebergTableProvider>().unwrap();
+    let IcebergTableSource::Static {
+        table: pinned_table,
+        snapshot_id: pinned_id,
+    } = pinned.source()
+    else {
+        panic!("expected a detached Iceberg table");
+    };
+    assert_eq!(*pinned_id, Some(snapshot_id));
+    let write = ctx
+        .sql("INSERT INTO archive.test_plan_nodes.my_table VALUES (3, 'hopper')")
+        .await?;
+    assert!(
+        write
+            .collect()
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("Write operations are not supported")
+    );
     // A later write, so a scan reading the current snapshot rather than the
     // pinned one would return its row too.
     ctx.sql("INSERT INTO catalog.test_plan_nodes.my_table VALUES (3, 'hopper')")
@@ -208,7 +242,7 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
         .unwrap();
     assert_ne!(latest_snapshot_id, snapshot_id);
     let plan = ctx
-        .sql("SELECT foo2 FROM pinned WHERE foo1 = 1")
+        .sql("SELECT foo2 FROM archive.test_plan_nodes.my_table WHERE foo1 = 1")
         .await?
         .create_physical_plan()
         .await?;
@@ -262,7 +296,7 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     let foo2_only = Arc::new(pinned.schema().project(&[1])?);
     let files = FileScanTaskProviderBuilder::new(
         ctx.task_ctx(),
-        pinned.table().clone(),
+        pinned_table.clone(),
         Arc::clone(&foo2_only),
     )
     .with_snapshot_id(Some(snapshot_id))
@@ -271,8 +305,8 @@ async fn test_plan_nodes_are_inspectable() -> Result<(), Box<dyn Error>> {
     let partial = IcebergDataSource::builder(
         &ctx.copied_config(),
         foo2_only,
-        pinned.table().file_io().clone(),
-        pinned.table().reader_builder(),
+        pinned_table.file_io().clone(),
+        pinned_table.reader_builder(),
         files,
     )
     .build()?;

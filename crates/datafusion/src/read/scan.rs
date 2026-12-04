@@ -15,28 +15,35 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
 use super::file_scan_task_provider::{FileScanTaskProvider, FileScanTaskProviderContext};
-use crate::to_datafusion_error;
+use crate::config::arrow_reader_options;
+use crate::{from_datafusion_error, to_datafusion_error};
 
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::common::stats::Precision;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::common::{Statistics, exec_err};
-use datafusion::datasource::source::DataSource;
+use datafusion::config::ConfigOptions;
+use datafusion::datasource::source::{DataSource, OpenArgs};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::projection::ProjectionExprs;
 use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::limit::LimitStream;
-use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet};
+use datafusion::physical_plan::metrics::{
+    BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
+    MetricType,
+};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{DisplayFormatType, Partitioning};
 use datafusion::prelude::SessionConfig;
-use futures::TryStreamExt;
-use iceberg::arrow::{ArrowReader, ArrowReaderBuilder, ArrowReaderOptions};
+use futures::stream::poll_fn;
+use futures::{StreamExt, TryStreamExt};
+use iceberg::arrow::{ArrowReader, ArrowReaderBuilder, ScanMetrics};
 use iceberg::io::FileIO;
 
 /// Reads the tasks of a [`FileScanTaskProvider`] using a process-local reader.
@@ -67,9 +74,9 @@ impl Debug for IcebergDataSource {
 impl IcebergDataSource {
     /// Starts source construction with session reader settings and explicit local
     /// storage/runtime resources. `reader` must use the supplied `file_io`.
-    /// This replaces the settings on `reader` with session reader defaults.
-    /// Batch size and page-index settings come from `config`; file concurrency
-    /// defaults to one because DataFusion runs partitions concurrently.
+    /// This replaces any options already set on `reader`. The new options come
+    /// from the session's typed `iceberg::arrow::ArrowReaderOptions`
+    /// extension when present, otherwise from the DataFusion and Iceberg SQL settings.
     /// A later [`IcebergDataSourceBuilder::with_reader`] overrides these defaults.
     /// No discovery or current-runtime lookup is performed, even with eager
     /// planning enabled: the caller supplies the task provider at construction.
@@ -90,17 +97,10 @@ impl IcebergDataSource {
         reader: ArrowReaderBuilder,
         file_scan_task_provider: Arc<dyn FileScanTaskProvider>,
     ) -> IcebergDataSourceBuilder {
-        let options = ArrowReaderOptions::builder()
-            .with_batch_size(config.batch_size())
-            .with_row_selection_enabled(
-                config.options().execution.parquet.enable_page_index,
-            )
-            .with_data_file_concurrency_limit(1)
-            .build();
         IcebergDataSourceBuilder {
             schema,
             file_io,
-            reader: reader.with_options(options).build(),
+            reader: reader.with_options(arrow_reader_options(config)).build(),
             fetch: None,
             file_scan_task_provider,
         }
@@ -220,6 +220,27 @@ fn validate_provider(provider: &dyn FileScanTaskProvider) -> Result<()> {
     Ok(())
 }
 
+/// Copies reader totals into an additive counter, including reads cancelled while pending.
+struct BytesScanned {
+    reader: ScanMetrics,
+    counter: Count,
+    reported: usize,
+}
+
+impl BytesScanned {
+    fn record(&mut self) {
+        let bytes = self.reader.bytes_read() as usize;
+        self.counter.add(bytes - self.reported);
+        self.reported = bytes;
+    }
+}
+
+impl Drop for BytesScanned {
+    fn drop(&mut self) {
+        self.record();
+    }
+}
+
 impl DataSource for IcebergDataSource {
     fn apply_expressions(
         &self,
@@ -233,6 +254,22 @@ impl DataSource for IcebergDataSource {
         partition: usize,
         context: Arc<TaskContext>,
     ) -> Result<SendableRecordBatchStream> {
+        self.open_with_args(OpenArgs::new(partition, context))
+    }
+
+    fn create_sibling_state(
+        &self,
+        _config: &ConfigOptions,
+    ) -> Option<Arc<dyn Any + Send + Sync>> {
+        self.file_scan_task_provider.create_sibling_state()
+    }
+
+    fn open_with_args(&self, args: OpenArgs) -> Result<SendableRecordBatchStream> {
+        let OpenArgs {
+            partition,
+            context,
+            sibling_state,
+        } = args;
         if partition >= self.output_partitioning().partition_count() {
             return exec_err!("Invalid Iceberg scan partition {partition}");
         }
@@ -240,15 +277,33 @@ impl DataSource for IcebergDataSource {
             partition,
             FileScanTaskProviderContext {
                 task_context: &context,
+                sibling_state,
             },
         )?;
-        let stream = self
+        let bytes_scanned = MetricBuilder::new(&self.metrics)
+            .with_type(MetricType::Summary)
+            .with_category(MetricCategory::Bytes)
+            .counter("bytes_scanned", partition);
+
+        let result = self
             .reader
             .clone()
-            .read(tasks)
-            .map_err(to_datafusion_error)?
-            .stream()
-            .map_err(to_datafusion_error);
+            .read(tasks.map_err(from_datafusion_error).boxed())
+            .map_err(to_datafusion_error)?;
+        // Reader bytes include data and delete files, but not manifest discovery.
+        let mut bytes_scanned = BytesScanned {
+            reader: result.metrics().clone(),
+            counter: bytes_scanned,
+            reported: 0,
+        };
+        let mut batches = result.stream().map_err(to_datafusion_error);
+        let stream = poll_fn(move |cx| {
+            let poll = batches.poll_next_unpin(cx);
+            if poll.is_ready() {
+                bytes_scanned.record();
+            }
+            poll
+        });
         Ok(Box::pin(LimitStream::new(
             Box::pin(RecordBatchStreamAdapter::new(self.schema.clone(), stream)),
             0,
@@ -346,7 +401,7 @@ mod tests {
     use datafusion::common::Statistics;
     use datafusion::common::stats::Precision;
     use datafusion::datasource::source::DataSource;
-    use datafusion::prelude::SessionContext;
+    use datafusion::prelude::{SessionConfig, SessionContext};
     use iceberg::io::FileIO;
     use iceberg::spec::{
         FormatVersion, MAIN_BRANCH, NestedField, Operation, PartitionSpec, PrimitiveType,
@@ -423,7 +478,9 @@ mod tests {
             DataType::Int64,
             false,
         )]));
-        let context = SessionContext::new();
+        let context = SessionContext::new_with_config(
+            SessionConfig::new().with_target_partitions(1),
+        );
         let provider = FileScanTaskProviderBuilder::new(
             context.task_ctx(),
             table.clone(),

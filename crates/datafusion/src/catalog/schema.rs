@@ -20,83 +20,93 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use dashmap::DashMap;
 use datafusion::catalog::SchemaProvider;
-use datafusion::common::{exec_datafusion_err, exec_err, plan_datafusion_err};
+use datafusion::common::{
+    config_err, exec_datafusion_err, exec_err, not_impl_datafusion_err,
+    plan_datafusion_err,
+};
 use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
 use datafusion::execution::TaskContext;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
-use futures::future::try_join_all;
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
 use iceberg::inspect::MetadataTableType;
 use iceberg::spec::FormatVersion;
+use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 
-use crate::table_provider::IcebergCatalogTableProvider;
+use crate::metadata::IcebergMetadataTableProvider;
+use crate::table_provider::IcebergTableProvider;
 use crate::to_datafusion_error;
 
-/// Represents a [`SchemaProvider`] for the Iceberg [`Catalog`], managing
-/// access to table providers within a specific namespace.
+/// An Iceberg namespace. Each live lookup loads current metadata from its catalog.
 #[derive(Debug)]
 pub(crate) struct IcebergSchemaProvider {
-    /// Reference to the Iceberg catalog
-    catalog: Arc<dyn Catalog>,
-    /// The namespace this schema represents
-    namespace: NamespaceIdent,
-    /// A concurrent map where keys are table names
-    /// and values are dynamic references to objects implementing the
-    /// [`TableProvider`] trait.
-    /// Wrapped in Arc to allow sharing across async boundaries in register_table.
-    tables: Arc<DashMap<String, Arc<IcebergCatalogTableProvider>>>,
+    pub(super) namespace: NamespaceIdent,
+    ddl_catalog: Option<Arc<dyn Catalog>>,
+    tables: Arc<DashMap<String, Registration>>,
+}
+
+#[derive(Clone, Debug)]
+enum Registration {
+    Live(Arc<dyn Catalog>),
+    /// Built by `add_static` from detached table metadata.
+    Static(Arc<IcebergTableProvider>),
 }
 
 impl IcebergSchemaProvider {
-    /// Asynchronously tries to construct a new [`IcebergSchemaProvider`]
-    /// using the given client to fetch and initialize table providers for
-    /// the provided namespace in the Iceberg [`Catalog`].
-    ///
-    /// This method retrieves a list of table names
-    /// attempts to create a table provider for each table name, and
-    /// collects these providers into a `HashMap`.
-    pub(crate) async fn try_new(
-        client: Arc<dyn Catalog>,
+    pub(super) fn fixed(namespace: NamespaceIdent) -> Self {
+        Self {
+            namespace,
+            ddl_catalog: None,
+            tables: Arc::default(),
+        }
+    }
+
+    pub(super) async fn try_new(
+        catalog: Arc<dyn Catalog>,
         namespace: NamespaceIdent,
     ) -> Result<Self> {
-        // TODO:
-        // Tables and providers should be cached based on table_name
-        // if we have a cache miss; we update our internal cache & check again
-        // As of right now; tables might become stale.
-        let table_names: Vec<_> = client
+        let tables = catalog
             .list_tables(&namespace)
             .await
-            .map_err(to_datafusion_error)?
-            .iter()
-            .map(|tbl| tbl.name().to_string())
-            .collect();
-
-        let providers = try_join_all(
-            table_names
-                .iter()
-                .map(|name| {
-                    IcebergCatalogTableProvider::try_new(
-                        client.clone(),
-                        namespace.clone(),
-                        name,
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-        .await?;
-
-        let tables = Arc::new(DashMap::new());
-        for (name, provider) in table_names.into_iter().zip(providers) {
-            tables.insert(name, Arc::new(provider));
+            .map_err(to_datafusion_error)?;
+        let schema = Self {
+            ddl_catalog: Some(catalog.clone()),
+            ..Self::fixed(namespace)
+        };
+        for id in tables {
+            schema.add_live(id.name, catalog.clone());
         }
+        Ok(schema)
+    }
 
-        Ok(IcebergSchemaProvider {
-            catalog: client,
-            namespace,
-            tables,
+    pub(super) fn add_live(&self, name: String, catalog: Arc<dyn Catalog>) {
+        self.tables.insert(name, Registration::Live(catalog));
+    }
+
+    pub(super) fn add_static(&self, table: Table, snapshot: Option<i64>) -> Result<()> {
+        let name = table.identifier().name.clone();
+        let provider = IcebergTableProvider::from_table(table, snapshot)?;
+        if self
+            .tables
+            .insert(name.clone(), Registration::Static(Arc::new(provider)))
+            .is_some()
+        {
+            return config_err!(
+                "Duplicate table registration for {}.{name}",
+                self.namespace
+            );
+        }
+        Ok(())
+    }
+
+    fn catalog_for_ddl(&self) -> Result<Arc<dyn Catalog>> {
+        self.ddl_catalog.clone().ok_or_else(|| {
+            not_impl_datafusion_err!(
+                "Cannot change membership of a fixed Iceberg table registration in {}",
+                self.namespace
+            )
         })
     }
 }
@@ -127,21 +137,42 @@ impl SchemaProvider for IcebergSchemaProvider {
     }
 
     async fn table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
-        if let Some((table_name, metadata_table_name)) = name.split_once('$') {
-            let metadata_table_type = MetadataTableType::try_from(metadata_table_name)
-                .map_err(|e| plan_datafusion_err!("{e}"))?;
-            if let Some(table) = self.tables.get(table_name) {
-                let metadata_table = table.metadata_table(metadata_table_type).await?;
-                return Ok(Some(Arc::new(metadata_table)));
-            } else {
-                return Ok(None);
+        // Iceberg's Flink SQL convention uses `table$history` and `table$snapshots`.
+        // https://iceberg.apache.org/docs/latest/flink-queries/#inspecting-tables
+        let (table_name, metadata_table_type) = match name.split_once('$') {
+            Some((table_name, metadata_table_name)) => {
+                let metadata_table_type =
+                    MetadataTableType::try_from(metadata_table_name)
+                        .map_err(|e| plan_datafusion_err!("{e}"))?;
+                (table_name, Some(metadata_table_type))
             }
-        }
-
-        Ok(self
-            .tables
-            .get(name)
-            .map(|entry| entry.value().clone() as Arc<dyn TableProvider>))
+            None => (name, None),
+        };
+        let Some(entry) = self.tables.get(table_name).map(|e| e.value().clone()) else {
+            return Ok(None);
+        };
+        let provider: Arc<dyn TableProvider> = match entry {
+            Registration::Live(catalog) => {
+                let id = TableIdent::new(self.namespace.clone(), table_name.into());
+                let table = catalog.load_table(&id).await.map_err(to_datafusion_error)?;
+                match metadata_table_type {
+                    Some(kind) => {
+                        Arc::new(IcebergMetadataTableProvider::try_new(table, kind)?)
+                    }
+                    None => {
+                        Arc::new(IcebergTableProvider::from_loaded(catalog, id, &table)?)
+                    }
+                }
+            }
+            Registration::Static(provider) => match metadata_table_type {
+                Some(kind) => {
+                    let (table, _) = provider.resolve().await?;
+                    Arc::new(IcebergMetadataTableProvider::try_new(table, kind)?)
+                }
+                None => provider,
+            },
+        };
+        Ok(Some(provider))
     }
 
     fn register_table(
@@ -149,6 +180,7 @@ impl SchemaProvider for IcebergSchemaProvider {
         name: String,
         table: Arc<dyn TableProvider>,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
+        let catalog = self.catalog_for_ddl()?;
         // Check if table already exists
         if self.table_exist(name.as_str()) {
             return exec_err!("Table {name} already exists");
@@ -172,7 +204,6 @@ impl SchemaProvider for IcebergSchemaProvider {
             .format_version(format_version)
             .build();
 
-        let catalog = self.catalog.clone();
         let namespace = self.namespace.clone();
         let tables = self.tables.clone();
         let name_clone = name.clone();
@@ -190,16 +221,7 @@ impl SchemaProvider for IcebergSchemaProvider {
                     .await
                     .map_err(to_datafusion_error)?;
 
-                // Create a new table provider using the catalog reference
-                let table_provider = IcebergCatalogTableProvider::try_new(
-                    catalog.clone(),
-                    namespace.clone(),
-                    name_clone.clone(),
-                )
-                .await?;
-
-                // Store the new table provider
-                tables.insert(name_clone, Arc::new(table_provider));
+                tables.insert(name_clone, Registration::Live(catalog));
 
                 Ok(None)
             })
@@ -212,12 +234,12 @@ impl SchemaProvider for IcebergSchemaProvider {
     }
 
     fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
+        let catalog = self.catalog_for_ddl()?;
         // Check if table exists
         if !self.table_exist(name) {
             return Ok(None);
         }
 
-        let catalog = self.catalog.clone();
         let namespace = self.namespace.clone();
         let tables = self.tables.clone();
         let table_name = name.to_string();
@@ -226,20 +248,19 @@ impl SchemaProvider for IcebergSchemaProvider {
         let result = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Handle::current();
             rt.block_on(async move {
-                let table_ident = TableIdent::new(namespace, table_name.clone());
-
-                // Drop the table from the Iceberg catalog
+                // Load the table before dropping it, to return its provider
+                let ident = TableIdent::new(namespace, table_name.clone());
+                let removed =
+                    IcebergTableProvider::from_catalog(catalog.clone(), ident.clone())
+                        .await?;
                 catalog
-                    .drop_table(&table_ident)
+                    .drop_table(&ident)
                     .await
                     .map_err(to_datafusion_error)?;
 
-                // Remove from local cache and return the removed provider
-                let removed = tables
-                    .remove(&table_name)
-                    .map(|(_, table)| table as Arc<dyn TableProvider>);
+                tables.remove(&table_name);
 
-                Ok(removed)
+                Ok(Some(Arc::new(removed) as Arc<dyn TableProvider>))
             })
         });
 

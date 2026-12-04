@@ -24,11 +24,11 @@ use datafusion::arrow::compute::{concat_batches, sort_to_indices, take_record_ba
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::TableProvider;
 use datafusion::execution::context::SessionContext;
-use datafusion::physical_plan::common::collect;
+use datafusion::physical_plan::collect;
 use iceberg::TableIdent;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use iceberg::transaction::{AddColumn, ApplyTransactionAction, Transaction};
-use iceberg_datafusion::IcebergCatalogTableProvider;
+use iceberg_datafusion::IcebergTableProvider;
 use iceberg_datafusion_test_tools::{FixtureCatalog, display_schema};
 
 /// A catalog-backed provider keeps the schema it was built with, but scans the
@@ -51,12 +51,7 @@ async fn test_scan_after_schema_evolution_reads_provider_columns()
     let client = fixtures.catalog();
 
     let provider = Arc::new(
-        IcebergCatalogTableProvider::try_new(
-            client.clone(),
-            ident.namespace().clone(),
-            ident.name(),
-        )
-        .await?,
+        IcebergTableProvider::from_catalog(client.clone(), ident.clone()).await?,
     );
     let ctx = SessionContext::new();
     ctx.register_table("t", provider.clone())?;
@@ -66,6 +61,7 @@ async fn test_scan_after_schema_evolution_reads_provider_columns()
         .await?;
 
     let table = client.load_table(&ident).await?;
+    let original_snapshot = table.metadata().current_snapshot_id().unwrap();
     let tx = Transaction::new(&table);
     tx.update_schema()
         .add_column(AddColumn::optional(
@@ -78,12 +74,8 @@ async fn test_scan_after_schema_evolution_reads_provider_columns()
 
     // A scan reads the schema of the snapshot it reads, so write a snapshot
     // with the new column, through a provider that sees it.
-    let evolved = IcebergCatalogTableProvider::try_new(
-        client.clone(),
-        ident.namespace().clone(),
-        ident.name(),
-    )
-    .await?;
+    let evolved =
+        IcebergTableProvider::from_catalog(client.clone(), ident.clone()).await?;
     insta::assert_snapshot!(display_schema(&evolved.schema()), @r#"
     Field { "foo1": Int32, metadata: {"PARQUET:field_id": "1"} }
     Field { "foo2": Utf8, metadata: {"PARQUET:field_id": "2"} }
@@ -95,13 +87,22 @@ async fn test_scan_after_schema_evolution_reads_provider_columns()
         .collect()
         .await?;
 
+    // The latest metadata now contains both schemas. A detached scan pinned to
+    // the first snapshot still projects the schema under which it was written.
+    let latest = client.load_table(&ident).await?;
+    let historical = IcebergTableProvider::from_table(latest, Some(original_snapshot))?;
+    assert_eq!(historical.schema(), provider.schema());
+
     let plan = provider.scan(&ctx.state(), None, &[], None).await?;
     assert_eq!(plan.schema(), provider.schema());
     // The rows come from two data files, which may be read in either order.
     // They are joined under their own schema, not the plan's, so that a column
     // the plan does not report would show.
-    assert_eq!(plan.properties().partitioning.partition_count(), 1);
-    let batches = collect(plan.execute(0, ctx.task_ctx())?).await?;
+    assert_eq!(
+        plan.properties().partitioning.partition_count(),
+        ctx.copied_config().target_partitions()
+    );
+    let batches = collect(plan, ctx.task_ctx()).await?;
     let batch = concat_batches(&batches[0].schema(), &batches)?;
     let order = sort_to_indices(batch.column_by_name("foo1").unwrap(), None, None)?;
     let sorted = take_record_batch(&batch, &order)?;

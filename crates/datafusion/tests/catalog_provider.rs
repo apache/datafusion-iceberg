@@ -22,6 +22,7 @@ use std::error::Error;
 use std::sync::Arc;
 
 use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
+use datafusion::catalog::CatalogProvider;
 use datafusion::execution::context::SessionContext;
 use datafusion::parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
@@ -54,7 +55,11 @@ async fn test_provider_plan_stream_schema() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
 
     let provider = ctx.catalog("catalog").unwrap();
@@ -76,12 +81,17 @@ async fn test_provider_plan_stream_schema() -> Result<(), Box<dyn Error>> {
         .await
         .unwrap();
 
+    let logical_schema = df.schema().inner().clone();
     let task_ctx = Arc::new(df.task_ctx());
     let plan = df.create_physical_plan().await.unwrap();
-    assert_eq!(plan.properties().partitioning.partition_count(), 1);
+    assert_eq!(
+        plan.properties().partitioning.partition_count(),
+        ctx.copied_config().target_partitions()
+    );
     let stream = plan.execute(0, task_ctx).unwrap();
 
     // Ensure both the plan and the stream conform to the same schema
+    assert_eq!(logical_schema.fields(), plan.schema().fields());
     assert_eq!(plan.schema(), stream.schema());
     assert_eq!(
         stream.schema().as_ref(),
@@ -109,7 +119,11 @@ async fn test_provider_list_table_names() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
 
     let provider = ctx.catalog("catalog").unwrap();
@@ -142,7 +156,11 @@ async fn test_provider_list_schema_names() -> Result<(), Box<dyn Error>> {
     let ctx = SessionContext::new();
     ctx.register_catalog(
         "catalog",
-        Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+        Arc::new(
+            IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                .build()
+                .await?,
+        ),
     );
 
     let provider = ctx.catalog("catalog").unwrap();
@@ -154,6 +172,67 @@ async fn test_provider_list_schema_names() -> Result<(), Box<dyn Error>> {
         expected
             .iter()
             .all(|item| result.contains(&item.to_string()))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixed_catalog_exposes_only_configured_tables() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let orders = TableIdent::from_strs(["sales", "orders"])?;
+    fixtures
+        .table(orders.clone(), foo_schema())
+        .create()
+        .await?;
+    let other = TableIdent::from_strs(["sales", "other"])?;
+    fixtures.table(other, foo_schema()).create().await?;
+    let catalog = IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+        .with_fixed_tables([orders])
+        .build()
+        .await?;
+    let schema = catalog.schema("sales").unwrap();
+    assert!(schema.table("other").await?.is_none());
+    assert!(schema.table("other$history").await?.is_none());
+    let ctx = SessionContext::new();
+    ctx.register_catalog("fixed", Arc::new(catalog));
+    ctx.sql("INSERT INTO fixed.sales.orders VALUES (42, 'paid')")
+        .await?
+        .collect()
+        .await?;
+    assert!(
+        ctx.sql("CREATE TABLE fixed.sales.new_table (id INT)")
+            .await
+            .is_err()
+    );
+    assert!(ctx.sql("DROP TABLE fixed.sales.orders").await.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn static_builder_accumulates_tables_by_identifier() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let orders = fixtures
+        .table(TableIdent::from_strs(["sales", "orders"])?, foo_schema())
+        .create()
+        .await?;
+    let shipments = fixtures
+        .table(TableIdent::from_strs(["sales", "shipments"])?, foo_schema())
+        .create()
+        .await?;
+    let catalog = IcebergCatalogProvider::static_builder()
+        .add_static_table(orders.table().clone())
+        .add_static_table(shipments.table().clone())
+        .build()?;
+
+    let schema = catalog.schema("sales").unwrap();
+    assert!(schema.table("orders").await?.is_some());
+    assert!(schema.table("shipments").await?.is_some());
+    assert!(
+        IcebergCatalogProvider::static_builder()
+            .add_static_table(orders.table().clone())
+            .add_static_table(orders.table().clone())
+            .build()
+            .is_err()
     );
     Ok(())
 }

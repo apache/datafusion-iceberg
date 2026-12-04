@@ -27,8 +27,10 @@ mod tests {
     use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
     use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProviderFactory};
     use iceberg_datafusion_test_tools::{
-        FixtureCatalog, IcebergTestHarness, create_taxi_table,
+        FixtureCatalog, IcebergTestHarness, ReadCountingStorageFactory, TaxiTableOptions,
+        create_taxi_table,
     };
+
     #[tokio::test]
     async fn pushes_down_compound_predicates() -> Result<()> {
         let (plan, batches) = IcebergTestHarness::builder()
@@ -49,8 +51,7 @@ mod tests {
             CoalescePartitionsExec
               AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
                 FilterExec: pickup_date@2 = 2024-01-10 AND payment_type@1 IN (SET) ([1, 2]) AND trip_distance@0 >= 2, projection=[]
-                  RepartitionExec: partitioning=RoundRobinBatch(16), input_partitions=1
-                    DataSourceExec: format=iceberg, projection=[trip_distance, payment_type, pickup_date], provider=lazy, predicate=((pickup_date = 2024-01-10) AND (payment_type IN (1, 2))) AND (trip_distance >= 2)
+                  DataSourceExec: format=iceberg, projection=[trip_distance, payment_type, pickup_date], provider=lazy, predicate=((pickup_date = 2024-01-10) AND (payment_type IN (1, 2))) AND (trip_distance >= 2)
         ");
         insta::assert_snapshot!(batches, @r"
         +-------+
@@ -86,8 +87,7 @@ mod tests {
                 RepartitionExec: partitioning=Hash([pickup_date@0], 16), input_partitions=16
                   AggregateExec: mode=Partial, gby=[pickup_date@0 as pickup_date], aggr=[count(Int64(1))]
                     FilterExec: pickup_date@0 = 2024-01-10 OR pickup_date@0 = 2024-01-11
-                      RepartitionExec: partitioning=RoundRobinBatch(16), input_partitions=1
-                        DataSourceExec: format=iceberg, projection=[pickup_date], provider=lazy, predicate=(pickup_date = 2024-01-10) OR (pickup_date = 2024-01-11)
+                      DataSourceExec: format=iceberg, projection=[pickup_date], provider=lazy, predicate=(pickup_date = 2024-01-10) OR (pickup_date = 2024-01-11)
         ");
         insta::assert_snapshot!(batches, @r"
     +-------------+-------+
@@ -115,8 +115,7 @@ mod tests {
             CoalescePartitionsExec
               AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
                 FilterExec: passenger_count@0 IS NULL, projection=[]
-                  RepartitionExec: partitioning=RoundRobinBatch(16), input_partitions=1
-                    DataSourceExec: format=iceberg, projection=[passenger_count], provider=lazy, predicate=passenger_count IS NULL
+                  DataSourceExec: format=iceberg, projection=[passenger_count], provider=lazy, predicate=passenger_count IS NULL
         ");
         insta::assert_snapshot!(batches, @r"
         +-------+
@@ -148,8 +147,7 @@ mod tests {
             CoalescePartitionsExec
               AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
                 FilterExec: pickup_date@1 = 2024-01-10 AND trip_distance@0 + 1 > 3, projection=[]
-                  RepartitionExec: partitioning=RoundRobinBatch(16), input_partitions=1
-                    DataSourceExec: format=iceberg, projection=[trip_distance, pickup_date], provider=lazy, predicate=pickup_date = 2024-01-10
+                  DataSourceExec: format=iceberg, projection=[trip_distance, pickup_date], provider=lazy, predicate=pickup_date = 2024-01-10
         ");
         insta::assert_snapshot!(batches, @r"
         +-------+
@@ -176,8 +174,7 @@ mod tests {
             CoalescePartitionsExec
               AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
                 FilterExec: trip_distance@0 + 1 > 20, projection=[]
-                  RepartitionExec: partitioning=RoundRobinBatch(16), input_partitions=1
-                    DataSourceExec: format=iceberg, projection=[trip_distance], provider=lazy
+                  DataSourceExec: format=iceberg, projection=[trip_distance], provider=lazy
         ");
         insta::assert_snapshot!(batches, @r"
         +-------+
@@ -208,7 +205,11 @@ mod tests {
         let ctx = SessionContext::new();
         ctx.register_catalog(
             "catalog",
-            Arc::new(IcebergCatalogProvider::try_new(fixtures.catalog()).await?),
+            Arc::new(
+                IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+                    .build()
+                    .await?,
+            ),
         );
         let records = ctx
             .sql("select * from catalog.ns.t1 where (foo > 1 and length(bar) = 1 ) or bar is null")
@@ -231,6 +232,50 @@ mod tests {
         // the first row is logical_plan, the second row is physical_plan
         let expected = "predicate=(foo > 1) OR (bar IS NULL)";
         assert!(s.value(1).trim().contains(expected));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn parquet_pruning_controls_row_group_reads() -> Result<()> {
+        let storage = ReadCountingStorageFactory::default();
+        let harness = IcebergTestHarness::builder()
+            .with_iceberg_table_factory(
+                IcebergTableProviderFactory::new_with_storage_factory(Arc::new(
+                    storage.clone(),
+                )),
+            )
+            .with_table(
+                TaxiTableOptions::default()
+                    .with_rows_per_group(5_000)
+                    .create()
+                    .await?,
+            )
+            .with_config_option("datafusion.execution.parquet.enable_page_index", false)
+            .with_config_option("datafusion.execution.parquet.pruning", true)
+            .build()
+            .await?;
+
+        // Trips are ordered by pickup time. Only the first row group can match.
+        let query = "SELECT count(*) AS trips FROM taxi
+                     WHERE pickup_at < TIMESTAMP '2024-01-08 00:00:06'";
+        let (_, pruned_rows) = harness.query(query).await?;
+        let pruned_reads = storage.take_reads();
+        harness
+            .query("SET datafusion.execution.parquet.pruning = false")
+            .await?;
+        let (_, unpruned_rows) = harness.query(query).await?;
+        let unpruned_reads = storage.take_reads();
+
+        insta::assert_snapshot!(pruned_rows, @"
+        +-------+
+        | trips |
+        +-------+
+        | 2     |
+        +-------+
+        ");
+        assert_eq!(pruned_rows, unpruned_rows);
+        assert_eq!(pruned_reads, 2);
+        assert_eq!(unpruned_reads, 6);
         Ok(())
     }
 }
