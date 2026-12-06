@@ -20,7 +20,7 @@ use datafusion::logical_expr::expr::{InList, ScalarFunction};
 use datafusion::logical_expr::{BinaryExpr, Expr, Like, Operator};
 use datafusion::scalar::ScalarValue;
 use iceberg::expr::{BinaryExpression, Predicate, PredicateOperator, Reference};
-use iceberg::spec::{Datum, PrimitiveLiteral};
+use iceberg::spec::{Datum, PrimitiveLiteral, PrimitiveType, Type};
 
 /// A filter converted to an iceberg [`Predicate`].
 enum Converted {
@@ -362,10 +362,32 @@ fn scalar_value_to_datum(value: &ScalarValue) -> Option<Datum> {
         ScalarValue::TimestampNanosecond(Some(v), Some(_)) => {
             Some(Datum::timestamptz_nanos(*v))
         }
-        // TODO: Convert `Decimal128` literals with `Datum::decimal`, so filters
-        // on decimal columns are pushed down.
+        ScalarValue::Decimal128(Some(v), precision, scale) => {
+            decimal_to_datum(*v, *precision, *scale)
+        }
         _ => None,
     }
+}
+
+/// Converts a `Decimal128` literal to an Iceberg decimal with the same value,
+/// precision and scale. Returns `None` if Iceberg can't hold it: Arrow allows a
+/// negative scale and a value with more digits than its precision, Iceberg
+/// neither.
+fn decimal_to_datum(value: i128, precision: u8, scale: i8) -> Option<Datum> {
+    let precision = u32::from(precision);
+    let scale = u32::try_from(scale).ok()?;
+    // `try_from_bytes` reads Iceberg's serialization of a decimal, its unscaled
+    // value in big-endian two's complement, so the value is kept exactly. It
+    // doesn't validate the datum; `to` checks that the value fits the precision.
+    //
+    // TODO: Use `Datum::decimal_from_mantissa` instead if iceberg-rust makes it
+    // public. It builds the datum and checks the precision in one call.
+    let datum = Datum::try_from_bytes(
+        &value.to_be_bytes(),
+        PrimitiveType::Decimal { precision, scale },
+    )
+    .ok()?;
+    datum.to(&Type::decimal(precision, scale).ok()?).ok()
 }
 
 #[cfg(test)]
@@ -377,7 +399,7 @@ mod tests {
     use datafusion::logical_expr::utils::split_conjunction;
     use datafusion::prelude::{Expr, SessionContext};
     use iceberg::expr::{Predicate, Reference};
-    use iceberg::spec::Datum;
+    use iceberg::spec::{Datum, Type};
     use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
     use super::convert_filters_to_predicate;
@@ -707,6 +729,109 @@ mod tests {
             None,
         ));
         assert_eq!(datum, None);
+    }
+
+    /// An Iceberg decimal parsed from `value`, so the expected datums don't come
+    /// from the conversion they test.
+    fn decimal(value: &str, precision: u32, scale: u32) -> Datum {
+        Datum::decimal_from_str(value)
+            .unwrap()
+            .to(&Type::decimal(precision, scale).unwrap())
+            .unwrap()
+    }
+
+    #[test]
+    fn test_scalar_value_to_datum_decimal() {
+        use datafusion::common::ScalarValue;
+
+        let cases = [
+            (
+                ScalarValue::Decimal128(Some(1234), 10, 2),
+                Some(decimal("12.34", 10, 2)),
+            ),
+            (
+                ScalarValue::Decimal128(Some(-1234), 10, 2),
+                Some(decimal("-12.34", 10, 2)),
+            ),
+            // Trailing zeros and scale are kept: 1.20 is not 1.2 at scale 1.
+            (
+                ScalarValue::Decimal128(Some(120), 5, 2),
+                Some(decimal("1.20", 5, 2)),
+            ),
+            (
+                ScalarValue::Decimal128(Some(0), 1, 0),
+                Some(decimal("0", 1, 0)),
+            ),
+            (
+                ScalarValue::Decimal128(Some(5), 3, 3),
+                Some(decimal("0.005", 3, 3)),
+            ),
+            (
+                ScalarValue::Decimal128(Some(10_i128.pow(38) - 1), 38, 0),
+                Some(decimal(&"9".repeat(38), 38, 0)),
+            ),
+            (
+                ScalarValue::Decimal128(Some(1 - 10_i128.pow(38)), 38, 10),
+                Some(decimal(
+                    &format!("-{}.{}", "9".repeat(28), "9".repeat(10)),
+                    38,
+                    10,
+                )),
+            ),
+            // More digits than the precision allows, which Arrow doesn't check.
+            (ScalarValue::Decimal128(Some(1000), 3, 0), None),
+            (ScalarValue::Decimal128(Some(10_i128.pow(38)), 38, 0), None),
+            // Iceberg has no negative scales.
+            (ScalarValue::Decimal128(Some(12), 10, -2), None),
+            (ScalarValue::Decimal128(None, 10, 2), None),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(super::scalar_value_to_datum(&value), expected, "{value:?}");
+        }
+    }
+
+    #[test]
+    fn test_predicate_conversion_with_decimal() {
+        use datafusion::common::ScalarValue;
+        use datafusion::prelude::{col, lit};
+
+        let price = || col("price");
+        let value = |v| lit(ScalarValue::Decimal128(Some(v), 10, 2));
+        let cases = [
+            (
+                price().gt(value(1234)),
+                Reference::new("price").greater_than(decimal("12.34", 10, 2)),
+            ),
+            (
+                value(-1234).lt_eq(price()),
+                Reference::new("price")
+                    .greater_than_or_equal_to(decimal("-12.34", 10, 2)),
+            ),
+            (
+                price().in_list(vec![value(100), value(-5)], false),
+                Reference::new("price")
+                    .is_in([decimal("1.00", 10, 2), decimal("-0.05", 10, 2)]),
+            ),
+            (
+                price().in_list(vec![value(100)], true),
+                Reference::new("price").is_not_in([decimal("1.00", 10, 2)]),
+            ),
+        ];
+        for (expr, expected) in cases {
+            assert_eq!(
+                convert_filters_to_predicate(std::slice::from_ref(&expr)),
+                Some(expected),
+                "{expr}"
+            );
+        }
+
+        // An IN list with a value Iceberg can't hold isn't pushed down at all:
+        // the other values alone would skip rows that match it.
+        let expr = price().in_list(
+            vec![value(100), lit(ScalarValue::Decimal128(Some(1000), 3, 0))],
+            false,
+        );
+        assert_eq!(convert_filters_to_predicate(&[expr]), None);
     }
 
     #[test]

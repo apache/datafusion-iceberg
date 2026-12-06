@@ -20,7 +20,9 @@ mod tests {
     use std::error::Error;
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{Array, StringArray};
+    use datafusion::arrow::array::{
+        Array, ArrayRef, Decimal128Array, Int64Array, RecordBatch, StringArray,
+    };
     use datafusion::error::Result;
     use datafusion::prelude::SessionContext;
     use iceberg::TableIdent;
@@ -232,6 +234,78 @@ mod tests {
         // the first row is logical_plan, the second row is physical_plan
         let expected = "predicate=(foo > 1) OR (bar IS NULL)";
         assert!(s.value(1).trim().contains(expected));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn decimal_filters_skip_files() -> Result<()> {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))
+                    .into(),
+                NestedField::optional(
+                    2,
+                    "price",
+                    Type::Primitive(PrimitiveType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    }),
+                )
+                .into(),
+            ])
+            .build()
+            .unwrap();
+        let mut table = FixtureCatalog::try_new()
+            .await?
+            .table(
+                TableIdent::from_strs(["default", "prices"]).unwrap(),
+                schema,
+            )
+            .create()
+            .await?;
+        let batch = |ids: Vec<i64>, prices: Vec<Option<i128>>| -> Result<RecordBatch> {
+            let prices = Decimal128Array::from(prices).with_precision_and_scale(10, 2)?;
+            Ok(RecordBatch::try_from_iter([
+                ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
+                ("price", Arc::new(prices) as ArrayRef),
+            ])?)
+        };
+        let files = table
+            .append()
+            .file(batch(vec![1, 2], vec![Some(-1234), Some(-1)])?)
+            .file(batch(vec![3], vec![Some(120)])?)
+            .file(batch(vec![4, 5], vec![Some(1234), None])?)
+            .commit()
+            .await?;
+        let storage = ReadCountingStorageFactory::default();
+        let (plan, rows) = IcebergTestHarness::builder()
+            .with_iceberg_table_factory(
+                IcebergTableProviderFactory::new_with_storage_factory(Arc::new(
+                    storage.clone(),
+                )),
+            )
+            .with_table(table)
+            .query("SELECT id FROM prices WHERE price > CAST('1.20' AS DECIMAL(10, 2))")
+            .await?;
+
+        insta::assert_snapshot!(plan, @"
+        FilterExec: price@1 > 1.20, projection=[id@0]
+          CooperativeExec
+            DataSourceExec: format=iceberg, projection=[id, price], provider=lazy, predicate=price > 1.20
+        ");
+        insta::assert_snapshot!(rows, @"
+        +----+
+        | id |
+        +----+
+        | 4  |
+        +----+
+        ");
+        // Only the last file's bounds include a price above 1.20.
+        let opens = files
+            .iter()
+            .map(|file| storage.file_opens(file.file_path()))
+            .collect::<Vec<_>>();
+        assert_eq!(opens, [0, 0, 1]);
         Ok(())
     }
 
