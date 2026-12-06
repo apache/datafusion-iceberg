@@ -67,6 +67,16 @@ jobs:
       # Ensure the library builds without DataFusion features unified in by
       # workspace dev-dependencies or tooling crates.
       - run: cargo check --locked -p iceberg-datafusion --lib
+      # Ensure the library does not pull DataFusion's SQL stack into its default
+      # dependency graph (an opt-in `sql` feature later would remain allowed).
+      - name: Check library does not enable SQL
+        run: |
+          sql_deps="$(cargo tree --locked -p iceberg-datafusion -e normal -i sqlparser)"
+          if [ -n "$sql_deps" ]; then
+            echo "iceberg-datafusion must not depend on sqlparser by default:" >&2
+            printf '%s\n' "$sql_deps" >&2
+            exit 1
+          fi
 
   test:
     name: Test
