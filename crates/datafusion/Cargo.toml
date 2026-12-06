@@ -47,6 +47,7 @@ harness = false
 
 [dev-dependencies]
 criterion = "0.8"
+datafusion = { workspace = true, features = ["parquet", "sql"] }
 iceberg-datafusion-test-tools = { workspace = true }
 insta = "1"
 parquet = "60"
