@@ -39,10 +39,11 @@ Discovery retains projected columns' file metrics in the native Iceberg tasks.
 `EagerFileScanTaskProvider` aggregates bounds, null counts and byte estimates for
 its complete assignment or for the requested partition. Reconstructing a provider
 from assigned task groups preserves these file metrics without reopening manifests.
-Missing metrics stay unknown. Bounds are inexact; floating-point bounds require a
-known zero NaN count. Predicates, deletes and file splits leave column statistics
-unknown for the affected assignment because file metrics describe the unfiltered
-whole file.
+Missing metrics stay unknown. Bounds are inexact and floating-point bounds require
+a known zero NaN count. Tasks with a predicate or deletes retain their file bounds.
+Their positive null counts and fixed-width byte estimates become inexact because
+fewer rows may be returned. A known zero stays exact. File column metrics are
+unavailable for byte-range tasks.
 
 Fixed-width byte estimates use Arrow widths and record counts, not compressed
 Parquet sizes. For other columns, file column sizes provide inexact estimates.
@@ -50,8 +51,9 @@ The common data source applies its fetch limit to the provider's statistics.
 
 When available, discovery also reads distinct-value estimates from the selected
 snapshot's Theta blob metadata (`ndv`); it does not open Puffin files. These estimates
-belong to the complete snapshot scan. They are not copied to individual partitions
-(unless there is only one), and reconstructing a provider from groups drops them.
+apply to the scan as a whole. When the selected files have a known record count,
+it caps the snapshot NDV estimate. Individual partitions receive the estimate
+only when there is a single partition. Reconstructing a provider from groups drops it.
 Snapshot NDVs are neither summed across files nor treated as worker-local counts.
 
 Lazy scans keep their existing snapshot row estimates; enabling this option does
