@@ -19,27 +19,29 @@
 mod tests {
     use std::any::Any;
     use std::collections::HashMap;
+    use std::error::Error;
+    use std::fmt::Write;
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
-    use datafusion::datasource::source::DataSourceExec;
-    use iceberg::puffin::APACHE_DATASKETCHES_THETA_V1;
-    use iceberg::spec::{
-        BlobMetadata, NestedField, PrimitiveType, Schema, StatisticsFile, Type,
-    };
-    use iceberg::table::Table;
-    use iceberg::{Runtime, TableIdent};
-    use iceberg_datafusion::read::{EagerFileScanTaskProvider, IcebergDataSource};
-    use iceberg_datafusion::{IcebergCatalogProvider, to_datafusion_error};
-    use iceberg_datafusion_test_tools::{FixtureCatalog, FixtureTable};
-    use parquet::file::properties::{EnabledStatistics, WriterProperties};
-
+    use datafusion::arrow::array::record_batch;
+    use datafusion::datasource::source::{DataSource, DataSourceExec};
     use datafusion::error::Result;
     use datafusion::physical_plan::ExecutionPlan;
-    use iceberg_datafusion::{IcebergDataFusionConfig, IcebergTableProviderFactory};
-    use iceberg_datafusion_test_tools::{
-        IcebergTestHarness, ReadCountingStorageFactory, create_taxi_table,
+    use datafusion::prelude::SessionConfig;
+    use iceberg::TableIdent;
+    use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
+    use iceberg::puffin::APACHE_DATASKETCHES_THETA_V1;
+    use iceberg::spec::{BlobMetadata, DataFile, StatisticsFile};
+    use iceberg::table::Table;
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    use iceberg_datafusion::read::{EagerFileScanTaskProvider, IcebergDataSource};
+    use iceberg_datafusion::{
+        IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProviderFactory,
     };
+    use iceberg_datafusion_test_tools::{
+        FixtureCatalog, IcebergTestHarness, ReadCountingStorageFactory, create_taxi_table,
+    };
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     #[tokio::test]
     async fn lazy_snapshot_count_belongs_to_the_scan_not_either_reader() -> Result<()> {
@@ -117,259 +119,78 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eager_column_statistics_follow_projection_and_fetch() -> Result<()> {
-        let mut table = empty_items().await?;
-        table
-            .append()
-            .file(items(vec![1, 2, 3], vec![Some(10), None, Some(30)])?)
-            .file(items(vec![4, 5, 6], vec![Some(40), None, Some(60)])?)
-            .commit()
-            .await?;
-        let harness = IcebergTestHarness::builder()
-            .with_iceberg_table_factory(IcebergTableProviderFactory::new())
-            .with_table(table)
-            .with_session_extension(|mut state| {
-                state
-                    .config()
-                    .get_or_insert_default()
-                    .options_mut()
-                    .extensions
-                    .insert(IcebergDataFusionConfig::default());
-                state
-            })
-            .with_config_option("iceberg.execution.eager_file_planning", true)
-            .with_config_option("iceberg.execution.column_stats_enabled", true)
-            .with_config_option("datafusion.execution.target_partitions", 1)
-            .build()
-            .await?;
-        // Only value (field id 2) is projected, not the id column's bounds.
-        let plan = harness.physical_plan("SELECT value FROM items").await?;
-        insta::assert_snapshot!(harness.source_statistics(&plan)?, @"
-        all partitions (1): Rows=Exact(6), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) ScanBytes=Exact(48))]
-        partition 0: Rows=Exact(6), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) ScanBytes=Exact(48))]
+    async fn eager_column_statistics_follow_the_selected_files()
+    -> Result<(), Box<dyn Error>> {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let (table, files) = items_history(&fixtures).await?;
+        let config = SessionConfig::new()
+            .with_option_extension(IcebergDataFusionConfig::default())
+            .set_bool("iceberg.execution.eager_file_planning", true)
+            .set_bool("iceberg.execution.column_stats_enabled", true)
+            .with_target_partitions(1);
+        let mut builder = IcebergTestHarness::builder()
+            .configure_session(|state| Ok(state.with_config(config)))?;
+        for (name, snapshot) in [("original", 1), ("deleted", 2), ("incomplete", 3)] {
+            let catalog = IcebergCatalogProvider::static_builder()
+                .add_snapshot(table.clone(), snapshot)
+                .build()?;
+            builder = builder.with_catalog(name, Arc::new(catalog));
+        }
+        let harness = builder.build().await?;
+        let sql = "SELECT value FROM original.default.items";
+        let plan = harness.physical_plan(sql).await?;
+        let original = iceberg_source(&plan).unwrap();
+        let full = original.partition_statistics(None)?;
+        assert_eq!(original.partition_statistics(Some(0))?, full);
+        let mut transcript = format!("{sql}\n{full}\n");
+        for sql in [
+            "SELECT value FROM original.default.items LIMIT 2",
+            "SELECT value FROM original.default.items WHERE value >= 50",
+            "SELECT id, value FROM deleted.default.items",
+            "SELECT value FROM incomplete.default.items",
+        ] {
+            let plan = harness.physical_plan(sql).await?;
+            let source = iceberg_source(&plan).unwrap();
+            writeln!(transcript, "{sql}\n{}", source.partition_statistics(None)?)?;
+        }
+        insta::assert_snapshot!(transcript, @"
+        SELECT value FROM original.default.items
+        Rows=Exact(6), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) Distinct=Inexact(4) ScanBytes=Exact(48))]
+        SELECT value FROM original.default.items LIMIT 2
+        Rows=Exact(2), Bytes=Inexact(16), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) Distinct=Inexact(2) ScanBytes=Inexact(16))]
+        SELECT value FROM original.default.items WHERE value >= 50
+        Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) Distinct=Inexact(3) ScanBytes=Inexact(24))]
+        SELECT id, value FROM deleted.default.items
+        Rows=Inexact(6), Bytes=Inexact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Inexact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) ScanBytes=Inexact(48))]
+        SELECT value FROM incomplete.default.items
+        Rows=Inexact(8), Bytes=Inexact(64), [(Col[0]: Distinct=Inexact(6) ScanBytes=Inexact(64))]
         ");
 
-        let limited = harness
-            .physical_plan("SELECT value FROM items LIMIT 2")
-            .await?;
-        insta::assert_snapshot!(harness.source_statistics(&limited)?, @"
-        all partitions (1): Rows=Exact(2), Bytes=Inexact(16), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) ScanBytes=Inexact(16))]
-        partition 0: Rows=Exact(2), Bytes=Inexact(16), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) ScanBytes=Inexact(16))]
-        ");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn eager_column_statistics_follow_assignments_but_snapshot_ndvs_do_not()
-    -> Result<()> {
-        let mut fixture = empty_items().await?;
-        let files = fixture
-            .append()
-            .file(items(vec![1, 2, 3], vec![Some(10), None, Some(30)])?)
-            .file(items(vec![4, 5, 6], vec![Some(40), None, Some(60)])?)
-            .commit()
-            .await?;
-        fixture
-            .append()
-            .file(items(vec![7, 8], vec![Some(70), Some(80)])?)
-            .commit()
-            .await?;
-        // Snapshot 1 has four distinct non-null values; snapshot 2 has six.
-        // These metadata-only NDVs need no Puffin file to be opened.
-        let metadata = fixture
-            .table()
-            .metadata()
-            .clone()
-            .into_builder(None)
-            .set_statistics(theta_statistics(1, 2, 4))
-            .set_statistics(theta_statistics(2, 2, 6))
-            .build()
-            .map_err(to_datafusion_error)?
-            .metadata;
-        let table = Table::builder()
-            .runtime(Runtime::current())
-            .identifier(fixture.ident().clone())
-            .file_io(fixture.table().file_io().clone())
-            .metadata(metadata)
-            .build()
-            .map_err(to_datafusion_error)?;
-        let catalog = IcebergCatalogProvider::static_builder()
-            .add_snapshot(table, 1)
-            .build()?;
-        let harness = IcebergTestHarness::builder()
-            .with_catalog("history", Arc::new(catalog))
-            .with_session_extension(|mut state| {
-                state
-                    .config()
-                    .get_or_insert_default()
-                    .options_mut()
-                    .extensions
-                    .insert(IcebergDataFusionConfig::default());
-                state
-            })
-            .with_config_option("iceberg.execution.eager_file_planning", true)
-            .with_config_option("iceberg.execution.column_stats_enabled", true)
-            .with_config_option("datafusion.execution.target_partitions", 1)
-            .build()
-            .await?;
-        let plan = harness
-            .physical_plan("SELECT * FROM history.default.items")
-            .await?;
-        insta::assert_snapshot!(harness.source_statistics(&plan)?, @"
-        all partitions (1): Rows=Exact(6), Bytes=Exact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Exact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) Distinct=Inexact(4) ScanBytes=Exact(48))]
-        partition 0: Rows=Exact(6), Bytes=Exact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Exact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) Distinct=Inexact(4) ScanBytes=Exact(48))]
-        ");
-
-        // The selected file has three rows, capping snapshot 1's NDV of four.
-        let filtered = harness
-            .physical_plan("SELECT value FROM history.default.items WHERE value >= 50")
-            .await?;
-        insta::assert_snapshot!(harness.source_statistics(&filtered)?, @"
-        all partitions (1): Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) Distinct=Inexact(3) ScanBytes=Inexact(24))]
-        partition 0: Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) Distinct=Inexact(3) ScanBytes=Inexact(24))]
-        ");
-
-        let source = iceberg_source(&plan).unwrap();
-        let provider = (source.file_scan_task_provider() as &dyn Any)
+        // Rebuild the assignment in reverse file order with an empty partition.
+        let provider = (original.file_scan_task_provider() as &dyn Any)
             .downcast_ref::<EagerFileScanTaskProvider>()
             .unwrap();
-        let first = provider
-            .tasks()
-            .find(|task| task.data_file_path() == files[0].file_path())
-            .unwrap()
-            .clone();
-        let second = provider
-            .tasks()
-            .find(|task| task.data_file_path() == files[1].file_path())
-            .unwrap()
-            .clone();
-        // Assign the second file first and retain an empty output partition.
-        // File metrics follow these groups; the whole-snapshot NDV must not.
-        let assigned = source.with_file_scan_task_provider(Arc::new(
-            EagerFileScanTaskProvider::try_new(vec![vec![second], vec![first], vec![]])?,
+        let task_for = |path: &str| {
+            provider
+                .tasks()
+                .find(|task| task.data_file_path() == path)
+                .unwrap()
+                .clone()
+        };
+        let groups = vec![
+            vec![task_for(files[1].file_path())],
+            vec![task_for(files[0].file_path())],
+            vec![],
+        ];
+        let assigned = original.with_file_scan_task_provider(Arc::new(
+            EagerFileScanTaskProvider::try_new(groups)?,
         ))?;
         let assigned: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(assigned);
         insta::assert_snapshot!(harness.source_statistics(&assigned)?, @"
-        all partitions (3): Rows=Exact(6), Bytes=Exact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Exact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) ScanBytes=Exact(48))]
-        partition 0: Rows=Exact(3), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(4)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Exact(24)),(Col[1]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Exact(1) ScanBytes=Exact(24))]
-        partition 1: Rows=Exact(3), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(3)) Null=Exact(0) ScanBytes=Exact(24)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(30)) Null=Exact(1) ScanBytes=Exact(24))]
-        partition 2: Rows=Exact(0), Bytes=Exact(0), [(Col[0]:),(Col[1]:)]
-        ");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn eager_predicates_retain_selected_file_estimates() -> Result<()> {
-        let mut table = empty_items().await?;
-        table
-            .append()
-            .file(items(vec![1, 2, 3], vec![Some(10), None, Some(30)])?)
-            .file(items(vec![4, 5, 6], vec![Some(40), None, Some(60)])?)
-            .commit()
-            .await?;
-        let harness = IcebergTestHarness::builder()
-            .with_iceberg_table_factory(IcebergTableProviderFactory::new())
-            .with_table(table)
-            .with_session_extension(|mut state| {
-                state
-                    .config()
-                    .get_or_insert_default()
-                    .options_mut()
-                    .extensions
-                    .insert(IcebergDataFusionConfig::default());
-                state
-            })
-            .with_config_option("iceberg.execution.eager_file_planning", true)
-            .with_config_option("iceberg.execution.column_stats_enabled", true)
-            .with_config_option("datafusion.execution.target_partitions", 1)
-            .build()
-            .await?;
-        let plan = harness
-            .physical_plan("SELECT value FROM items WHERE value >= 50")
-            .await?;
-        insta::assert_snapshot!(harness.source_statistics(&plan)?, @"
-        all partitions (1): Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) ScanBytes=Inexact(24))]
-        partition 0: Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) ScanBytes=Inexact(24))]
-        ");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn eager_deletes_retain_selected_file_estimates() -> Result<()> {
-        let mut table = empty_items().await?;
-        let files = table
-            .append()
-            .file(items(vec![1, 2, 3], vec![Some(10), None, Some(30)])?)
-            .file(items(vec![4, 5, 6], vec![Some(40), None, Some(60)])?)
-            .commit()
-            .await?;
-        // Removing a null row makes the manifest's null count stale.
-        table.delete_positions(&[(&files[0], 1)]).await?;
-        let harness = IcebergTestHarness::builder()
-            .with_iceberg_table_factory(IcebergTableProviderFactory::new())
-            .with_table(table)
-            .with_session_extension(|mut state| {
-                state
-                    .config()
-                    .get_or_insert_default()
-                    .options_mut()
-                    .extensions
-                    .insert(IcebergDataFusionConfig::default());
-                state
-            })
-            .with_config_option("iceberg.execution.eager_file_planning", true)
-            .with_config_option("iceberg.execution.column_stats_enabled", true)
-            .with_config_option("datafusion.execution.target_partitions", 1)
-            .build()
-            .await?;
-        let plan = harness.scan().await?;
-        insta::assert_snapshot!(harness.source_statistics(&plan)?, @"
-        all partitions (1): Rows=Inexact(6), Bytes=Inexact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Inexact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) ScanBytes=Inexact(48))]
-        partition 0: Rows=Inexact(6), Bytes=Inexact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Inexact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) ScanBytes=Inexact(48))]
-        ");
-        Ok(())
-    }
-
-    #[tokio::test]
-    async fn eager_column_statistics_do_not_ignore_files_with_missing_metrics()
-    -> Result<()> {
-        let mut table = empty_items().await?;
-        table
-            .append()
-            .file(items(vec![1, 2, 3], vec![Some(10), None, Some(30)])?)
-            .commit()
-            .await?;
-        table
-            .append()
-            .writer_properties(
-                WriterProperties::builder()
-                    .set_statistics_enabled(EnabledStatistics::None)
-                    .build(),
-            )
-            .file(items(vec![4, 5, 6], vec![Some(40), None, Some(60)])?)
-            .commit()
-            .await?;
-        let harness = IcebergTestHarness::builder()
-            .with_iceberg_table_factory(IcebergTableProviderFactory::new())
-            .with_table(table)
-            .with_session_extension(|mut state| {
-                state
-                    .config()
-                    .get_or_insert_default()
-                    .options_mut()
-                    .extensions
-                    .insert(IcebergDataFusionConfig::default());
-                state
-            })
-            .with_config_option("iceberg.execution.eager_file_planning", true)
-            .with_config_option("iceberg.execution.column_stats_enabled", true)
-            .with_config_option("datafusion.execution.target_partitions", 1)
-            .build()
-            .await?;
-        let plan = harness.scan().await?;
-        insta::assert_snapshot!(harness.source_statistics(&plan)?, @"
-        all partitions (1): Rows=Exact(6), Bytes=Exact(96), [(Col[0]: ScanBytes=Exact(48)),(Col[1]: ScanBytes=Exact(48))]
-        partition 0: Rows=Exact(6), Bytes=Exact(96), [(Col[0]: ScanBytes=Exact(48)),(Col[1]: ScanBytes=Exact(48))]
+        all partitions (3): Rows=Exact(6), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) ScanBytes=Exact(48))]
+        partition 0: Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Exact(1) ScanBytes=Exact(24))]
+        partition 1: Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(30)) Null=Exact(1) ScanBytes=Exact(24))]
+        partition 2: Rows=Exact(0), Bytes=Exact(0), [(Col[0]:)]
         ");
         Ok(())
     }
@@ -455,32 +276,48 @@ mod tests {
             .or_else(|| plan.children().into_iter().find_map(iceberg_source))
     }
 
-    async fn empty_items() -> Result<FixtureTable> {
-        let schema = Schema::builder()
-            .with_fields(vec![
-                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long))
-                    .into(),
-                NestedField::optional(2, "value", Type::Primitive(PrimitiveType::Long))
-                    .into(),
-            ])
-            .build()
-            .map_err(to_datafusion_error)?;
-        FixtureCatalog::try_new()
-            .await?
+    async fn items_history(
+        fixtures: &FixtureCatalog,
+    ) -> Result<(Table, Vec<DataFile>), Box<dyn Error>> {
+        let items = |ids: Vec<i64>, values: Vec<Option<i64>>| {
+            record_batch!(("id", Int64, ids), ("value", Int64, values))
+        };
+        let first = items(vec![1, 2, 3], vec![Some(10), None, Some(30)])?;
+        let mut fixture = fixtures
             .table(
-                TableIdent::from_strs(["default", "items"])
-                    .map_err(to_datafusion_error)?,
-                schema,
+                TableIdent::from_strs(["default", "items"])?,
+                arrow_schema_to_schema_auto_assign_ids(first.schema().as_ref())?,
             )
             .create()
-            .await
-    }
-
-    fn items(ids: Vec<i64>, values: Vec<Option<i64>>) -> Result<RecordBatch> {
-        Ok(RecordBatch::try_from_iter([
-            ("id", Arc::new(Int64Array::from(ids)) as ArrayRef),
-            ("value", Arc::new(Int64Array::from(values)) as ArrayRef),
-        ])?)
+            .await?;
+        // Snapshot 1 has two files. Snapshot 2 deletes a null from the first.
+        // Snapshot 3 adds a third file whose writer omitted column metrics.
+        let files = fixture
+            .append()
+            .file(first)
+            .file(items(vec![4, 5, 6], vec![Some(40), None, Some(60)])?)
+            .commit()
+            .await?;
+        fixture.delete_positions(&[(&files[0], 1)]).await?;
+        fixture
+            .append()
+            .writer_properties(
+                WriterProperties::builder()
+                    .set_statistics_enabled(EnabledStatistics::None)
+                    .build(),
+            )
+            .file(items(vec![7, 8], vec![Some(70), Some(80)])?)
+            .commit()
+            .await?;
+        let tx = Transaction::new(fixture.table());
+        let table = tx
+            .update_statistics()
+            .set_statistics(theta_statistics(1, 2, 4))
+            .set_statistics(theta_statistics(3, 2, 6))
+            .apply(tx)?
+            .commit(fixture.catalog().as_ref())
+            .await?;
+        Ok((table, files))
     }
 
     fn theta_statistics(snapshot_id: i64, field_id: i32, ndv: usize) -> StatisticsFile {
