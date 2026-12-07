@@ -27,20 +27,19 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
-use super::statistics::column_statistics;
+use super::statistics::{column_statistics, returns_every_record};
 
 /// Files discovered before execution, in groups that each become one output
 /// partition. Group order and empty groups are retained.
 /// Row counts sum the retained file record counts. The sum is exact when every
 /// task reads a whole file with no row predicate and no deletes, and an upper
 /// bound otherwise. Optional file column metrics are aggregated for the requested
-/// assignment only when every task reads all records. Snapshot NDVs are available
-/// only on the complete provider produced by discovery, not reconstructed groups.
+/// assignment, with inexact estimates when tasks may filter rows. Snapshot NDVs
+/// apply to the complete scan produced by discovery.
 #[derive(Debug)]
 pub struct EagerFileScanTaskProvider {
     file_scan_tasks: Vec<Vec<FileScanTask>>,
-    // Snapshot NDVs are not additive. Only discovery of the complete snapshot
-    // installs these; reconstruction from assigned groups intentionally omits them.
+    // Snapshot NDVs are not additive. Only discovery installs these estimates.
     pub(super) snapshot_ndvs: HashMap<i32, usize>,
 }
 
@@ -105,53 +104,46 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
             Some(partition) => &self.groups()[partition..=partition],
             None => self.groups(),
         };
-        let rows = groups.iter().flatten().try_fold(0_usize, |rows, task| {
+        let tasks = groups.iter().flatten();
+        let rows = tasks.clone().try_fold(0_usize, |rows, task| {
             rows.checked_add(usize::try_from(task.record_count()?).ok()?)
         });
-        let whole_files = groups.iter().flatten().all(returns_every_record);
+        let all_records = tasks.clone().all(returns_every_record);
         // Predicates and deletes may reduce a positive count, but cannot add rows.
         let num_rows = match rows {
             Some(0) => Precision::Exact(0),
-            Some(rows) if whole_files => Precision::Exact(rows),
+            Some(rows) if all_records => Precision::Exact(rows),
             Some(rows) => Precision::Inexact(rows),
             None => Precision::Absent,
         };
-        let mut statistics = Statistics::new_unknown(schema).with_num_rows(num_rows);
-        // File metrics describe whole files, not the rows left by a predicate,
-        // delete file or split. Keep those scans' column statistics unknown.
-        if whole_files {
-            statistics.column_statistics =
-                column_statistics(groups.iter().flatten(), schema);
-            // A snapshot NDV belongs to the whole scan. A single partition can
-            // use it only when that partition is the whole assignment.
-            if !self.snapshot_ndvs.is_empty()
-                && (partition.is_none() || self.groups().len() == 1)
-                && let Some(task) = self.tasks().next()
-            {
-                for (field, column) in schema
-                    .fields()
-                    .iter()
-                    .zip(&mut statistics.column_statistics)
+        let mut columns = column_statistics(tasks, schema);
+        // Use the snapshot estimate for the scan as a whole. Pruning can leave
+        // fewer rows than the snapshot has distinct values.
+        if !self.snapshot_ndvs.is_empty()
+            && (partition.is_none() || self.groups().len() == 1)
+            && let Some(task) = self.tasks().next()
+        {
+            for (field, column) in schema.fields().iter().zip(&mut columns) {
+                if let Some(ndv) = task
+                    .schema()
+                    .field_id_by_name(field.name())
+                    .and_then(|id| self.snapshot_ndvs.get(&id))
                 {
-                    if let Some(ndv) = task
-                        .schema()
-                        .field_id_by_name(field.name())
-                        .and_then(|id| self.snapshot_ndvs.get(&id))
-                    {
-                        column.distinct_count = Precision::Inexact(*ndv);
-                    }
+                    column.distinct_count =
+                        Precision::Inexact(rows.map_or(*ndv, |n| n.min(*ndv)));
                 }
             }
-            if !statistics.column_statistics.is_empty() {
-                statistics.total_byte_size = statistics
-                    .column_statistics
-                    .iter()
-                    .fold(Precision::Exact(0), |total, column| {
-                        total.add(&column.byte_size)
-                    });
-            }
         }
-        Ok(statistics)
+        let total_byte_size = columns
+            .iter()
+            .map(|column| column.byte_size)
+            .reduce(|total, bytes| total.add(&bytes))
+            .unwrap_or(Precision::Absent);
+        Ok(Statistics {
+            num_rows,
+            total_byte_size,
+            column_statistics: columns,
+        })
     }
 
     fn fmt_as(&self, f: &mut Formatter) -> std::fmt::Result {
@@ -176,15 +168,6 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
         }
         Ok(())
     }
-}
-
-/// Whether `task` reads a whole file with no row predicate and no deletes, so it
-/// returns exactly its record count.
-fn returns_every_record(task: &FileScanTask) -> bool {
-    task.predicate().is_none()
-        && task.deletes().is_empty()
-        && task.start() == 0
-        && task.length() == task.file_size_in_bytes()
 }
 
 #[cfg(test)]

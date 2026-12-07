@@ -19,34 +19,42 @@ use datafusion::arrow::datatypes::{Field, Schema};
 use datafusion::common::stats::Precision;
 use datafusion::common::{ColumnStatistics, HashMap, ScalarValue, Statistics};
 use iceberg::puffin::APACHE_DATASKETCHES_THETA_V1;
-use iceberg::scan::FileScanTask;
+use iceberg::scan::{FileScanTask, FileScanTaskColumnStats};
 use iceberg::spec::{Datum, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata};
+
+fn covers_whole_file(task: &FileScanTask) -> bool {
+    task.start() == 0 && task.length() == task.file_size_in_bytes()
+}
+
+pub(super) fn returns_every_record(task: &FileScanTask) -> bool {
+    covers_whole_file(task) && task.predicate().is_none() && task.deletes().is_empty()
+}
 
 /// Merge only the supplied files. Missing metrics stay unknown rather than
 /// silently treating a file without metrics as contributing zero.
 pub(super) fn column_statistics<'a>(
-    mut tasks: impl Iterator<Item = &'a FileScanTask>,
+    tasks: impl Iterator<Item = &'a FileScanTask>,
     schema: &Schema,
 ) -> Vec<ColumnStatistics> {
-    let Some(first) = tasks.next() else {
+    // A byte range cannot be assigned the metrics for the entire file.
+    let mut tasks = tasks.map(|task| {
+        let metrics = task.column_stats().filter(|_| covers_whole_file(task));
+        (task, metrics)
+    });
+    let Some((first, Some(metrics))) = tasks.next() else {
         return Statistics::unknown_column(schema);
     };
-    // Without metrics for one file, every aggregate column is unknown. This
-    // also avoids walking every column of every file when metrics are disabled.
-    if first.column_stats().is_none() {
-        return Statistics::unknown_column(schema);
-    }
     let mut columns: Vec<_> = schema
         .fields()
         .iter()
-        .map(|field| file_column_statistics(first, field))
+        .map(|field| file_column_statistics(first, metrics, field))
         .collect();
-    for task in tasks {
-        if task.column_stats().is_none() {
+    for (task, metrics) in tasks {
+        let Some(metrics) = metrics else {
             return Statistics::unknown_column(schema);
-        }
+        };
         for (column, field) in columns.iter_mut().zip(schema.fields()) {
-            let next = file_column_statistics(task, field);
+            let next = file_column_statistics(task, metrics, field);
             column.null_count = column.null_count.add(&next.null_count);
             column.min_value = column.min_value.min(&next.min_value);
             column.max_value = column.max_value.max(&next.max_value);
@@ -56,19 +64,28 @@ pub(super) fn column_statistics<'a>(
     columns
 }
 
-fn file_column_statistics(task: &FileScanTask, field: &Field) -> ColumnStatistics {
+fn file_column_statistics(
+    task: &FileScanTask,
+    metrics: &FileScanTaskColumnStats,
+    field: &Field,
+) -> ColumnStatistics {
     let mut column = ColumnStatistics::new_unknown();
-    let Some(metrics) = task.column_stats() else {
-        return column;
-    };
     let Some(id) = task.schema().field_id_by_name(field.name()) else {
         return column;
+    };
+    // Filtering can reduce a positive file count, but zero stays exact.
+    let count_precision = |value| {
+        if value == 0 || returns_every_record(task) {
+            Precision::Exact(value)
+        } else {
+            Precision::Inexact(value)
+        }
     };
     column.null_count = metrics
         .null_value_counts()
         .get(&id)
         .and_then(|value| usize::try_from(*value).ok())
-        .map(Precision::Exact)
+        .map(count_precision)
         .unwrap_or(Precision::Absent);
     // Iceberg bounds exclude NaNs. They are not bounds on the entire Arrow
     // column unless we know there are no NaNs.
@@ -97,7 +114,7 @@ fn file_column_statistics(task: &FileScanTask, field: &Field) -> ColumnStatistic
             .record_count()
             .and_then(|rows| usize::try_from(rows).ok())
             .and_then(|rows| rows.checked_mul(width))
-            .map(Precision::Exact),
+            .map(count_precision),
         None => metrics
             .column_sizes()
             .get(&id)

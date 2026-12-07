@@ -220,6 +220,15 @@ mod tests {
         partition 0: Rows=Exact(6), Bytes=Exact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Exact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) Distinct=Inexact(4) ScanBytes=Exact(48))]
         ");
 
+        // The selected file has three rows, capping snapshot 1's NDV of four.
+        let filtered = harness
+            .physical_plan("SELECT value FROM history.default.items WHERE value >= 50")
+            .await?;
+        insta::assert_snapshot!(harness.source_statistics(&filtered)?, @"
+        all partitions (1): Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) Distinct=Inexact(3) ScanBytes=Inexact(24))]
+        partition 0: Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) Distinct=Inexact(3) ScanBytes=Inexact(24))]
+        ");
+
         let source = iceberg_source(&plan).unwrap();
         let provider = (source.file_scan_task_provider() as &dyn Any)
             .downcast_ref::<EagerFileScanTaskProvider>()
@@ -250,7 +259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn eager_column_statistics_with_predicates_stay_unknown() -> Result<()> {
+    async fn eager_predicates_retain_selected_file_estimates() -> Result<()> {
         let mut table = empty_items().await?;
         table
             .append()
@@ -276,17 +285,17 @@ mod tests {
             .build()
             .await?;
         let plan = harness
-            .physical_plan("SELECT value FROM items WHERE value >= 30")
+            .physical_plan("SELECT value FROM items WHERE value >= 50")
             .await?;
         insta::assert_snapshot!(harness.source_statistics(&plan)?, @"
-        all partitions (1): Rows=Inexact(6), Bytes=Inexact(48), [(Col[0]:)]
-        partition 0: Rows=Inexact(6), Bytes=Inexact(48), [(Col[0]:)]
+        all partitions (1): Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) ScanBytes=Inexact(24))]
+        partition 0: Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) ScanBytes=Inexact(24))]
         ");
         Ok(())
     }
 
     #[tokio::test]
-    async fn eager_column_statistics_with_deletes_stay_unknown() -> Result<()> {
+    async fn eager_deletes_retain_selected_file_estimates() -> Result<()> {
         let mut table = empty_items().await?;
         let files = table
             .append()
@@ -315,8 +324,8 @@ mod tests {
             .await?;
         let plan = harness.scan().await?;
         insta::assert_snapshot!(harness.source_statistics(&plan)?, @"
-        all partitions (1): Rows=Inexact(6), Bytes=Inexact(96), [(Col[0]:),(Col[1]:)]
-        partition 0: Rows=Inexact(6), Bytes=Inexact(96), [(Col[0]:),(Col[1]:)]
+        all partitions (1): Rows=Inexact(6), Bytes=Inexact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Inexact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) ScanBytes=Inexact(48))]
+        partition 0: Rows=Inexact(6), Bytes=Inexact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Inexact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) ScanBytes=Inexact(48))]
         ");
         Ok(())
     }
