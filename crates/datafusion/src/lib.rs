@@ -18,6 +18,9 @@
 mod catalog;
 pub use catalog::*;
 
+#[cfg(feature = "proto")]
+pub mod codec;
+
 mod config;
 pub use config::{
     DataFileConcurrencyLimit, IcebergDataFusionConfig, IcebergExecutionConfig,
