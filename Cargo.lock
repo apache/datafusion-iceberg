@@ -3500,6 +3500,7 @@ dependencies = [
  "env_logger",
  "iceberg",
  "iceberg-datafusion",
+ "iceberg-datafusion-test-tools",
  "indicatif",
  "libtest-mimic",
  "log",

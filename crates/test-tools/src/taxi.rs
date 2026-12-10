@@ -33,7 +33,9 @@ use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeU
 use datafusion::error::Result;
 use datafusion::parquet::file::properties::{EnabledStatistics, WriterProperties};
 use iceberg::TableIdent;
-use iceberg::spec::{NestedField, PrimitiveType, Schema, Transform, Type};
+use iceberg::spec::{
+    NestedField, NullOrder, PrimitiveType, Schema, SortDirection, Transform, Type,
+};
 use rand::distr::Distribution;
 use rand::distr::weighted::WeightedIndex;
 use rand::{RngExt, SeedableRng};
@@ -52,8 +54,9 @@ pub const TAXI_FIRST_DAY: i32 = 19_730;
 const MICROS_PER_SECOND: i64 = 1_000_000;
 const SECONDS_PER_DAY: i64 = 86_400;
 
-/// Creates table `default.taxi` of trips, partitioned by `pickup_date`, with
-/// one snapshot that adds one file per day, in date order.
+/// Creates table `default.taxi` of trips, partitioned by `pickup_date` and
+/// sorted by `pickup_at` ascending, nulls first, with one snapshot that adds
+/// one file per day, in date order.
 ///
 /// The table is the only one in its own [`FixtureCatalog`], and keeps its
 /// files until dropped. Each file is a single row group with column chunk
@@ -94,6 +97,7 @@ impl TaxiTableOptions {
         let mut table = fixtures
             .table(ident, taxi_schema())
             .partition_by("pickup_date", Transform::Identity)
+            .sort_by("pickup_at", SortDirection::Ascending, NullOrder::First)
             .create()
             .await?;
         let mut append = table.append().writer_properties(
