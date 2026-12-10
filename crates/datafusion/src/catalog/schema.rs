@@ -22,7 +22,7 @@ use dashmap::DashMap;
 use datafusion::catalog::SchemaProvider;
 use datafusion::common::{
     config_err, exec_datafusion_err, exec_err, not_impl_datafusion_err,
-    plan_datafusion_err,
+    plan_datafusion_err, plan_err,
 };
 use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
@@ -33,7 +33,7 @@ use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
 use iceberg::inspect::MetadataTableType;
 use iceberg::spec::FormatVersion;
 use iceberg::table::Table;
-use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
+use iceberg::{Catalog, ErrorKind, NamespaceIdent, TableCreation, TableIdent};
 
 use crate::metadata::IcebergMetadataTableProvider;
 use crate::table_provider::IcebergTableProvider;
@@ -43,7 +43,12 @@ use crate::to_datafusion_error;
 #[derive(Debug)]
 pub(crate) struct IcebergSchemaProvider {
     pub(super) namespace: NamespaceIdent,
-    ddl_catalog: Option<Arc<dyn Catalog>>,
+    /// The catalog this namespace mirrors: lookups of names missing from
+    /// `tables`, and DDL, go to it. `None` for a fixed set of tables.
+    catalog: Option<Arc<dyn Catalog>>,
+    /// The tables when the namespace was built, updated by DDL through it but
+    /// not by other clients. With `catalog` set, only `table_names` and
+    /// `table_exist` rely on it.
     tables: Arc<DashMap<String, Registration>>,
 }
 
@@ -58,7 +63,7 @@ impl IcebergSchemaProvider {
     pub(super) fn fixed(namespace: NamespaceIdent) -> Self {
         Self {
             namespace,
-            ddl_catalog: None,
+            catalog: None,
             tables: Arc::default(),
         }
     }
@@ -72,7 +77,7 @@ impl IcebergSchemaProvider {
             .await
             .map_err(to_datafusion_error)?;
         let schema = Self {
-            ddl_catalog: Some(catalog.clone()),
+            catalog: Some(catalog.clone()),
             ..Self::fixed(namespace)
         };
         for id in tables {
@@ -102,7 +107,7 @@ impl IcebergSchemaProvider {
     }
 
     fn catalog_for_ddl(&self) -> Result<Arc<dyn Catalog>> {
-        self.ddl_catalog.clone().ok_or_else(|| {
+        self.catalog.clone().ok_or_else(|| {
             not_impl_datafusion_err!(
                 "Cannot change membership of a fixed Iceberg table registration in {}",
                 self.namespace
@@ -144,13 +149,21 @@ impl SchemaProvider for IcebergSchemaProvider {
             }
             None => (name, None),
         };
-        let Some(entry) = self.tables.get(table_name).map(|e| e.value().clone()) else {
-            return Ok(None);
+        // Another client may have created the table after the listing, so ask
+        // the catalog unless the set is fixed.
+        let entry = match self.tables.get(table_name) {
+            Some(entry) => entry.value().clone(),
+            None => match &self.catalog {
+                Some(catalog) => Registration::Live(catalog.clone()),
+                None => return Ok(None),
+            },
         };
         let provider: Arc<dyn TableProvider> = match entry {
             Registration::Live(catalog) => {
                 let id = TableIdent::new(self.namespace.clone(), table_name.into());
-                let table = catalog.load_table(&id).await.map_err(to_datafusion_error)?;
+                let Some(table) = load_if_exists(catalog.as_ref(), &id).await? else {
+                    return Ok(None);
+                };
                 match metadata_table_type {
                     Some(kind) => {
                         Arc::new(IcebergMetadataTableProvider::try_new(table, kind)?)
@@ -177,10 +190,7 @@ impl SchemaProvider for IcebergSchemaProvider {
         table: Arc<dyn TableProvider>,
     ) -> Result<Option<Arc<dyn TableProvider>>> {
         let catalog = self.catalog_for_ddl()?;
-        // Check if table already exists
-        if self.table_exist(name.as_str()) {
-            return exec_err!("Table {name} already exists");
-        }
+        ensure_not_metadata_name(&name)?;
 
         // Convert DataFusion schema to Iceberg schema
         // DataFusion schemas don't have field IDs, so we use the function that assigns them automatically
@@ -212,6 +222,8 @@ impl SchemaProvider for IcebergSchemaProvider {
                 // Verify the input table is empty - CREATE TABLE only accepts schema definition
                 ensure_table_is_empty(&table).await?;
 
+                // The catalog rejects a name that's taken. `tables` can't:
+                // other clients create and drop tables without updating it.
                 catalog
                     .create_table(&namespace, table_creation)
                     .await
@@ -231,10 +243,7 @@ impl SchemaProvider for IcebergSchemaProvider {
 
     fn deregister_table(&self, name: &str) -> Result<Option<Arc<dyn TableProvider>>> {
         let catalog = self.catalog_for_ddl()?;
-        // Check if table exists
-        if !self.table_exist(name) {
-            return Ok(None);
-        }
+        ensure_not_metadata_name(name)?;
 
         let namespace = self.namespace.clone();
         let tables = self.tables.clone();
@@ -244,11 +253,18 @@ impl SchemaProvider for IcebergSchemaProvider {
         let result = tokio::task::spawn_blocking(move || {
             let rt = tokio::runtime::Handle::current();
             rt.block_on(async move {
-                // Load the table before dropping it, to return its provider
+                // Load the table to return its provider. It may be missing from
+                // `tables` if another client created it.
                 let ident = TableIdent::new(namespace, table_name.clone());
-                let removed =
-                    IcebergTableProvider::from_catalog(catalog.clone(), ident.clone())
-                        .await?;
+                let Some(table) = load_if_exists(catalog.as_ref(), &ident).await? else {
+                    tables.remove(&table_name);
+                    return Ok(None);
+                };
+                let removed = IcebergTableProvider::from_loaded(
+                    catalog.clone(),
+                    ident.clone(),
+                    &table,
+                )?;
                 catalog
                     .drop_table(&ident)
                     .await
@@ -263,6 +279,37 @@ impl SchemaProvider for IcebergSchemaProvider {
         futures::executor::block_on(result)
             .map_err(|e| exec_datafusion_err!("Failed to drop Iceberg table: {e}"))?
     }
+}
+
+/// Loads a table, or returns `None` if the catalog has no such table or
+/// namespace, for example because another client dropped it after the listing.
+async fn load_if_exists(
+    catalog: &dyn Catalog,
+    ident: &TableIdent,
+) -> Result<Option<Table>> {
+    match catalog.load_table(ident).await {
+        Ok(table) => Ok(Some(table)),
+        Err(e)
+            if matches!(
+                e.kind(),
+                ErrorKind::TableNotFound | ErrorKind::NamespaceNotFound
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(to_datafusion_error(e)),
+    }
+}
+
+/// Rejects a name that `table()` reads as a metadata table (`t$snapshots`): a
+/// table created under it couldn't be read, and dropping it would drop nothing.
+fn ensure_not_metadata_name(name: &str) -> Result<()> {
+    if name.contains('$') {
+        return plan_err!(
+            "Iceberg table name {name} can't contain '$', which marks a metadata table"
+        );
+    }
+    Ok(())
 }
 
 /// Verifies that a table provider contains no data by scanning with LIMIT 1.

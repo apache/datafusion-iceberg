@@ -36,7 +36,8 @@ pub struct IcebergCatalogProvider {
 
 impl IcebergCatalogProvider {
     /// Starts a live catalog builder with a REST client, in-memory catalog, or caching wrapper.
-    /// By default, building the provider discovers namespaces and table names.
+    /// By default, building the provider discovers namespaces and table names;
+    /// tables other clients create or drop later are found by name when queried.
     pub fn catalog_builder(catalog: Arc<dyn Catalog>) -> IcebergCatalogProviderBuilder {
         IcebergCatalogProviderBuilder {
             catalog,
