@@ -98,6 +98,18 @@ The workspace uses a pinned `iceberg-rust` Git revision. Applications that
 also depend on Iceberg crates should use the same revision shown in
 [`Cargo.toml`](Cargo.toml) so Cargo uses one Iceberg crate source.
 
+## Write distribution
+
+Set the Iceberg table property `write.distribution-mode=hash` to send all rows
+for each Iceberg partition to one write task per insert. This can reduce small
+files when input tasks share a partition key. A hot key can limit write
+parallelism because all its rows go to the same task.
+
+The default is `none`, which accepts the input distribution. On unpartitioned
+tables, `hash` also accepts the input distribution. Mode names are
+case-insensitive. Inserts fail during planning for `range` (currently
+unsupported) and for unknown modes.
+
 ## Development
 
 The repository's [`rust-toolchain.toml`](rust-toolchain.toml) selects the Rust
