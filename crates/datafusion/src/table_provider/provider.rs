@@ -22,7 +22,9 @@ use async_trait::async_trait;
 use datafusion::arrow::datatypes::SchemaRef;
 use datafusion::catalog::Session;
 use datafusion::common::utils::project_schema;
-use datafusion::common::{config_datafusion_err, exec_datafusion_err, not_impl_err};
+use datafusion::common::{
+    config_datafusion_err, exec_datafusion_err, exec_err, not_impl_err,
+};
 use datafusion::datasource::sink::DataSinkExec;
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::datasource::{TableProvider, TableType};
@@ -34,7 +36,9 @@ use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
 use iceberg::{Catalog, TableIdent};
+use tokio::sync::oneshot;
 
+use super::IcebergTableProviderOptions;
 use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
 use crate::to_datafusion_error;
 use crate::write::commit::IcebergCommitSink;
@@ -48,6 +52,7 @@ use crate::write::repartition::repartition;
 pub struct IcebergTableProvider {
     source: IcebergTableSource,
     schema: SchemaRef,
+    options: IcebergTableProviderOptions,
 }
 
 /// The information needed to reopen a live table or reproduce a detached scan.
@@ -89,6 +94,7 @@ impl IcebergTableProvider {
         Ok(Self {
             source: IcebergTableSource::Catalog { catalog, ident },
             schema: Arc::new(schema),
+            options: IcebergTableProviderOptions::default(),
         })
     }
 
@@ -114,7 +120,14 @@ impl IcebergTableProvider {
         Ok(Self {
             source: IcebergTableSource::Static { table, snapshot_id },
             schema: Arc::new(schema),
+            options: IcebergTableProviderOptions::default(),
         })
+    }
+
+    /// Configures the scan runtime without changing the table source.
+    pub fn with_options(mut self, options: IcebergTableProviderOptions) -> Self {
+        self.options = options;
+        self
     }
 
     /// Returns the source and snapshot selection for plan inspection and codecs.
@@ -155,17 +168,32 @@ impl TableProvider for IcebergTableProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> Result<Arc<dyn ExecutionPlan>> {
-        let (table, snapshot_id) = self.resolve().await?;
+        let (mut table, snapshot_id) = self.resolve().await?;
+        if let Some(runtime) = &self.options.runtime {
+            table = table.with_runtime(runtime.clone());
+        }
         let schema = project_schema(&self.schema, projection)?;
-        let tasks = FileScanTaskProviderBuilder::new(
+        let builder = FileScanTaskProviderBuilder::new(
             state.task_ctx(),
             table.clone(),
             Arc::clone(&schema),
         )
         .with_snapshot_id(snapshot_id)
-        .with_filters(filters)
-        .build()
-        .await?;
+        .with_filters(filters);
+        let tasks = if let Some(runtime) = &self.options.runtime {
+            // Iceberg's runtime handles do not abort tasks on drop. Dropping
+            // this sender cancels discovery when the caller drops scan().
+            let (_cancel_on_drop, canceled) = oneshot::channel::<()>();
+            let task = runtime.io().spawn(async move {
+                tokio::select! {
+                    _ = canceled => exec_err!("Iceberg scan planning canceled"),
+                    result = builder.build() => result,
+                }
+            });
+            task.await.map_err(to_datafusion_error)??
+        } else {
+            builder.build().await?
+        };
         let source = IcebergDataSource::builder(
             state.config(),
             schema,

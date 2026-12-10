@@ -18,7 +18,9 @@
 //! DataFusion table access for live and detached Iceberg tables.
 
 mod factory;
+mod options;
 mod provider;
 
 pub use factory::IcebergTableProviderFactory;
+pub use options::IcebergTableProviderOptions;
 pub use provider::{IcebergTableProvider, IcebergTableSource};

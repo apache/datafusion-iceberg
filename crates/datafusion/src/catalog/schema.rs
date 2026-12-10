@@ -36,7 +36,7 @@ use iceberg::table::Table;
 use iceberg::{Catalog, NamespaceIdent, TableCreation, TableIdent};
 
 use crate::metadata::IcebergMetadataTableProvider;
-use crate::table_provider::IcebergTableProvider;
+use crate::table_provider::{IcebergTableProvider, IcebergTableProviderOptions};
 use crate::to_datafusion_error;
 
 /// An Iceberg namespace. Each live lookup loads current metadata from its catalog.
@@ -45,6 +45,7 @@ pub(crate) struct IcebergSchemaProvider {
     pub(super) namespace: NamespaceIdent,
     ddl_catalog: Option<Arc<dyn Catalog>>,
     tables: Arc<DashMap<String, Registration>>,
+    table_options: IcebergTableProviderOptions,
 }
 
 #[derive(Clone, Debug)]
@@ -60,7 +61,16 @@ impl IcebergSchemaProvider {
             namespace,
             ddl_catalog: None,
             tables: Arc::default(),
+            table_options: IcebergTableProviderOptions::default(),
         }
+    }
+
+    pub(super) fn with_table_options(
+        mut self,
+        options: IcebergTableProviderOptions,
+    ) -> Self {
+        self.table_options = options;
+        self
     }
 
     pub(super) async fn try_new(
@@ -87,7 +97,8 @@ impl IcebergSchemaProvider {
 
     pub(super) fn add_static(&self, table: Table, snapshot: Option<i64>) -> Result<()> {
         let name = table.identifier().name.clone();
-        let provider = IcebergTableProvider::from_table(table, snapshot)?;
+        let provider = IcebergTableProvider::from_table(table, snapshot)?
+            .with_options(self.table_options.clone());
         if self
             .tables
             .insert(name.clone(), Registration::Static(Arc::new(provider)))
@@ -150,19 +161,27 @@ impl SchemaProvider for IcebergSchemaProvider {
         let provider: Arc<dyn TableProvider> = match entry {
             Registration::Live(catalog) => {
                 let id = TableIdent::new(self.namespace.clone(), table_name.into());
-                let table = catalog.load_table(&id).await.map_err(to_datafusion_error)?;
+                let mut table =
+                    catalog.load_table(&id).await.map_err(to_datafusion_error)?;
+                if let Some(runtime) = &self.table_options.runtime {
+                    table = table.with_runtime(runtime.clone());
+                }
                 match metadata_table_type {
                     Some(kind) => {
                         Arc::new(IcebergMetadataTableProvider::try_new(table, kind)?)
                     }
-                    None => {
-                        Arc::new(IcebergTableProvider::from_loaded(catalog, id, &table)?)
-                    }
+                    None => Arc::new(
+                        IcebergTableProvider::from_loaded(catalog, id, &table)?
+                            .with_options(self.table_options.clone()),
+                    ),
                 }
             }
             Registration::Static(provider) => match metadata_table_type {
                 Some(kind) => {
-                    let (table, _) = provider.resolve().await?;
+                    let (mut table, _) = provider.resolve().await?;
+                    if let Some(runtime) = &self.table_options.runtime {
+                        table = table.with_runtime(runtime.clone());
+                    }
                     Arc::new(IcebergMetadataTableProvider::try_new(table, kind)?)
                 }
                 None => provider,

@@ -46,6 +46,8 @@ name = "lazy_scan"
 harness = false
 
 [dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+typetag = "0.2"
 criterion = "0.8"
 iceberg-datafusion-test-tools = { workspace = true }
 insta = "1"
