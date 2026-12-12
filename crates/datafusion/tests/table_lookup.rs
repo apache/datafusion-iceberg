@@ -203,6 +203,16 @@ mod tests {
             .await?;
         other_client.sql("INSERT INTO c.ns.t VALUES (1)").await?;
 
+        let error = session
+            .sql("CREATE TABLE c.ns.t (id INT NOT NULL)")
+            .await
+            .unwrap_err();
+        insta::assert_snapshot!(error.to_string(), @"Execution error: Table 'c.ns.t' already exists");
+        session
+            .sql("CREATE TABLE IF NOT EXISTS c.ns.t (id INT NOT NULL)")
+            .await?;
+
+        // Row 1 shows that `IF NOT EXISTS` left the table alone.
         session.sql("INSERT INTO c.ns.t VALUES (2)").await?;
         let rows = session.sql("SELECT * FROM c.ns.t ORDER BY id").await?;
         insta::assert_snapshot!(rows, @r"
@@ -223,14 +233,6 @@ mod tests {
     | 2         |
     +-----------+
     ");
-        let error = session
-            .sql("CREATE TABLE c.ns.t (id INT NOT NULL)")
-            .await
-            .unwrap_err();
-        insta::assert_snapshot!(error.to_string(), @"Execution error: Table 'c.ns.t' already exists");
-        session
-            .sql("CREATE TABLE IF NOT EXISTS c.ns.t (id INT NOT NULL)")
-            .await?;
 
         Ok(())
     }
@@ -269,7 +271,7 @@ mod tests {
             .sql(
                 "SELECT table_name, column_name, data_type \
                  FROM information_schema.columns \
-                 WHERE table_schema = 'ns' AND table_name NOT LIKE '%$%' \
+                 WHERE table_schema = 'ns' \
                  ORDER BY table_name, column_name",
             )
             .await?;
@@ -315,13 +317,13 @@ mod tests {
         let tables = session
             .sql("SELECT count(*) AS n FROM information_schema.tables WHERE table_schema = 'ns'")
             .await?;
-        insta::assert_snapshot!(tables, @"
-        +---+
-        | n |
-        +---+
-        | 0 |
-        +---+
-        ");
+        insta::assert_snapshot!(tables, @r"
+    +---+
+    | n |
+    +---+
+    | 0 |
+    +---+
+    ");
 
         Ok(())
     }
@@ -341,6 +343,8 @@ mod tests {
 
     /// The catalog has no table named `t$snapshots`, and `DROP TABLE` reports
     /// success when deregistering finds nothing, so this must be refused.
+    /// DataFusion's `drop_table` replaces any error from deregistering with
+    /// "doesn't exist", so the message is DataFusion's, not the `$` check's.
     #[tokio::test]
     async fn refuses_to_drop_a_metadata_table() -> Result<()> {
         let (session, _) = setup().await?;
