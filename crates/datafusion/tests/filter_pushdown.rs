@@ -20,7 +20,10 @@ mod tests {
     use std::error::Error;
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{Array, StringArray};
+    use datafusion::arrow::array::{
+        Array, ArrayRef, AsArray, Float64Array, RecordBatch, StringArray,
+    };
+    use datafusion::arrow::datatypes::Int64Type;
     use datafusion::error::Result;
     use datafusion::prelude::SessionContext;
     use iceberg::TableIdent;
@@ -30,6 +33,7 @@ mod tests {
         FixtureCatalog, IcebergTestHarness, ReadCountingStorageFactory, TaxiTableOptions,
         create_taxi_table,
     };
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     #[tokio::test]
     async fn pushes_down_compound_predicates() -> Result<()> {
@@ -51,7 +55,7 @@ mod tests {
             CoalescePartitionsExec
               AggregateExec: mode=Partial, gby=[], aggr=[count(Int64(1))]
                 FilterExec: pickup_date@2 = 2024-01-10 AND payment_type@1 IN (SET) ([1, 2]) AND trip_distance@0 >= 2, projection=[]
-                  DataSourceExec: format=iceberg, projection=[trip_distance, payment_type, pickup_date], provider=lazy, predicate=((pickup_date = 2024-01-10) AND (payment_type IN (1, 2))) AND (trip_distance >= 2)
+                  DataSourceExec: format=iceberg, projection=[trip_distance, payment_type, pickup_date], provider=lazy, predicate=((pickup_date = 2024-01-10) AND (payment_type IN (1, 2))) AND ((trip_distance >= 2) OR (trip_distance IS NAN))
         ");
         insta::assert_snapshot!(batches, @r"
         +-------+
@@ -276,6 +280,85 @@ mod tests {
         assert_eq!(pruned_rows, unpruned_rows);
         assert_eq!(pruned_reads, 2);
         assert_eq!(unpruned_reads, 6);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn nan_tests_prevent_row_group_pruning() -> Result<()> {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Double))
+                    .into(),
+            ])
+            .build()
+            .unwrap();
+        let mut table = fixtures
+            .table(TableIdent::from_strs(["default", "t"]).unwrap(), schema)
+            .create()
+            .await?;
+        // One file of five row groups, sorted on `x`, without NaN.
+        let values = Float64Array::from_iter_values((0..25_000).map(f64::from));
+        table
+            .append()
+            .writer_properties(
+                WriterProperties::builder()
+                    .set_max_row_group_row_count(Some(5_000))
+                    .set_statistics_enabled(EnabledStatistics::Chunk)
+                    .set_offset_index_disabled(true)
+                    .build(),
+            )
+            .file(RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(values) as ArrayRef,
+            )])?)
+            .commit()
+            .await?;
+        let storage = ReadCountingStorageFactory::default();
+        let harness = IcebergTestHarness::builder()
+            .with_iceberg_table_factory(
+                IcebergTableProviderFactory::new_with_storage_factory(Arc::new(
+                    storage.clone(),
+                )),
+            )
+            .with_table(table)
+            .with_config_option("datafusion.execution.parquet.enable_page_index", false)
+            .build()
+            .await?;
+
+        // Parquet statistics have no NaN counts, so iceberg-rust can't rule out
+        // `IS NAN` for a row group. `x > 24000.5` reads all five row groups, as
+        // without pruning, though min/max rule out four. Each read is the footer
+        // or one row group.
+        // TODO: Expect the `>` filter to read 2 with pruning once iceberg-rust
+        // resolves NaN tests from each file's NaN counts (apache/iceberg-rust#3885).
+        let mut results = Vec::new();
+        for (filter, pruning) in [
+            ("x = 24001.0", true),
+            ("x > 24000.5", true),
+            ("x > 24000.5", false),
+        ] {
+            harness
+                .query(&format!(
+                    "SET datafusion.execution.parquet.pruning = {pruning}"
+                ))
+                .await?;
+            let (plan, rows) = harness
+                .query_batches(&format!("SELECT count(*) FROM t WHERE {filter}"))
+                .await?;
+            let (_, pushed) = plan.split_once("predicate=").unwrap();
+            let count = rows[0].column(0).as_primitive::<Int64Type>().value(0);
+            let reads = storage.take_reads();
+            results.push(format!(
+                "{filter} => {} (pruning={pruning}): count={count} reads={reads}",
+                pushed.trim_end()
+            ));
+        }
+        insta::assert_snapshot!(results.join("\n"), @"
+        x = 24001.0 => (x = 24001) AND (x IS NOT NAN) (pruning=true): count=1 reads=2
+        x > 24000.5 => (x > 24000.5) OR (x IS NAN) (pruning=true): count=999 reads=6
+        x > 24000.5 => (x > 24000.5) OR (x IS NAN) (pruning=false): count=999 reads=6
+        ");
         Ok(())
     }
 }
