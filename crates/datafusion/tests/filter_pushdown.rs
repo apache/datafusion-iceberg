@@ -331,7 +331,7 @@ mod tests {
         // without pruning, though min/max rule out four. Each read is the footer
         // or one row group.
         // TODO: Expect the `>` filter to read 2 with pruning once iceberg-rust
-        // resolves NaN tests from each file's NaN counts (apache/iceberg-rust#3917).
+        // resolves NaN tests from each file's NaN counts (apache/iceberg-rust#3885).
         let mut results = Vec::new();
         for (filter, pruning) in [
             ("x = 24001.0", true),
