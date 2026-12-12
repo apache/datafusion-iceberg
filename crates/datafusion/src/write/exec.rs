@@ -215,7 +215,8 @@ impl ExecutionPlan for IcebergWriteExec {
         "IcebergWriteExec"
     }
 
-    /// Prevents the introduction of additional `RepartitionExec` and processing input in parallel.
+    /// The writer currently accepts its input's partitioning.
+    /// Partition-aware write distribution is tracked in #23.
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false]
     }
