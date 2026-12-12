@@ -375,9 +375,9 @@ fn scalar_value_to_datum(value: &ScalarValue) -> Option<Datum> {
 }
 
 /// Converts a `Decimal128` literal to an Iceberg decimal with the same value,
-/// precision and scale. Returns `None` if Iceberg can't hold it: Arrow allows a
-/// negative scale and a value with more digits than its precision, Iceberg
-/// neither.
+/// precision and scale. Returns `None` for a value with more digits than its
+/// precision, which Arrow allows and Iceberg doesn't, and for a negative scale,
+/// which iceberg-rust's `PrimitiveType::Decimal` can't represent.
 fn decimal_to_datum(value: i128, precision: u8, scale: i8) -> Option<Datum> {
     let precision = u32::from(precision);
     let scale = u32::try_from(scale).ok()?;
@@ -386,7 +386,8 @@ fn decimal_to_datum(value: i128, precision: u8, scale: i8) -> Option<Datum> {
     // doesn't validate the datum; `to` checks that the value fits the precision.
     //
     // TODO: Use `Datum::decimal_from_mantissa` instead if iceberg-rust makes it
-    // public. It builds the datum and checks the precision in one call.
+    // public (apache/iceberg-rust#3918). It builds the datum and checks the
+    // precision in one call.
     let datum = Datum::try_from_bytes(
         &value.to_be_bytes(),
         PrimitiveType::Decimal { precision, scale },
@@ -786,7 +787,7 @@ mod tests {
             // More digits than the precision allows, which Arrow doesn't check.
             (ScalarValue::Decimal128(Some(1000), 3, 0), None),
             (ScalarValue::Decimal128(Some(10_i128.pow(38)), 38, 0), None),
-            // Iceberg has no negative scales.
+            // iceberg-rust's decimal scale is unsigned.
             (ScalarValue::Decimal128(Some(12), 10, -2), None),
             (ScalarValue::Decimal128(None, 10, 2), None),
         ];
