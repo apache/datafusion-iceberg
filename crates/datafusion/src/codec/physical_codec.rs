@@ -32,10 +32,9 @@ use datafusion_proto::physical_plan::{
 use iceberg::Runtime;
 use iceberg::arrow::ArrowReaderBuilder;
 use iceberg::io::FileIO;
-use iceberg::scan::FileScanTask;
 use prost::Message;
 
-use super::proto::{FileIo, IcebergPlanNode, IcebergScan, PlanNode};
+use super::proto::{FileIo, IcebergPlanNode, IcebergScan, PlanNode, Provider};
 use crate::metadata::IcebergMetadataDataSource;
 use crate::read::{
     EagerFileScanTaskProvider, FileScanTaskProvider, IcebergDataSource,
@@ -55,9 +54,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// come from an [`EagerFileScanTaskProvider`]. Such a scan lists its files once,
 /// where it is planned, and each partition reads only its own group of files, so
 /// any process can run any of its partitions. Set
-/// `iceberg.execution.eager_file_planning` to plan scans this way. A lazy scan
-/// fails to encode: it lists its files when it runs, and its partitions share
-/// that listing, so they must all run in one process.
+/// `iceberg.execution.eager_file_planning` to plan scans this way. Scans whose
+/// files come from any other provider need a [`FileScanTaskProviderCodec`].
+/// Without one, a lazy scan fails to encode: it lists its files when it runs, and
+/// its partitions share that listing, so they must all run in one process.
 ///
 /// Encoding fails for any other node, so engines compose this codec with their
 /// own in a [`ComposedPhysicalExtensionCodec`]. Put it last there: when no codec
@@ -83,6 +83,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub struct IcebergPhysicalCodec {
     runtime: Runtime,
     file_io_codec: Option<Arc<dyn FileIOCodec>>,
+    provider_codec: Option<Arc<dyn FileScanTaskProviderCodec>>,
 }
 
 impl IcebergPhysicalCodec {
@@ -91,6 +92,7 @@ impl IcebergPhysicalCodec {
         Self {
             runtime,
             file_io_codec: None,
+            provider_codec: None,
         }
     }
 
@@ -101,12 +103,25 @@ impl IcebergPhysicalCodec {
         self
     }
 
+    /// Encodes scans whose files don't come from an [`EagerFileScanTaskProvider`]
+    /// with `codec`. Set the same codec where plans are encoded and where they are
+    /// decoded.
+    pub fn with_file_scan_task_provider_codec(
+        mut self,
+        codec: Arc<dyn FileScanTaskProviderCodec>,
+    ) -> Self {
+        self.provider_codec = Some(codec);
+        self
+    }
+
     fn encode_scan(&self, source: &IcebergDataSource) -> Result<IcebergScan> {
+        let provider = source.file_scan_task_provider();
         Ok(IcebergScan {
             schema: Some(source.schema().as_ref().try_into()?),
             fetch: source.fetch().map(|fetch| fetch as u64),
             file_io: Some(self.encode_file_io(source.file_io())?),
-            file_scan_tasks: encode_file_scan_tasks(source.file_scan_task_provider())?,
+            provider: Some(self.encode_provider(provider)?),
+            partition_count: provider.partitioning().partition_count() as u64,
         })
     }
 
@@ -120,7 +135,15 @@ impl IcebergPhysicalCodec {
         };
         let schema = SchemaRef::new(Schema::try_from(schema)?);
         let file_io = self.decode_file_io(scan.file_io, ctx)?;
-        let provider = decode_file_scan_tasks(&scan.file_scan_tasks)?;
+        let provider = self.decode_provider(scan.provider, ctx)?;
+        let partition_count = provider.partitioning().partition_count();
+        if partition_count as u64 != scan.partition_count {
+            return exec_err!(
+                "The Iceberg scan was planned with {} partitions, but its provider \
+                 decoded with {partition_count}",
+                scan.partition_count
+            );
+        }
         let fetch = scan
             .fetch
             .map(usize::try_from)
@@ -134,7 +157,7 @@ impl IcebergPhysicalCodec {
             schema,
             file_io,
             reader,
-            Arc::new(provider),
+            provider,
         )
         .with_fetch(fetch)
         .build()
@@ -175,34 +198,65 @@ impl IcebergPhysicalCodec {
             None => exec_err!("The encoded Iceberg scan has no storage access"),
         }
     }
-}
 
-/// Encodes the file groups of an eager scan; other providers can't be encoded.
-fn encode_file_scan_tasks(provider: &dyn FileScanTaskProvider) -> Result<Vec<u8>> {
-    let provider = provider as &dyn Any;
-    if let Some(eager) = provider.downcast_ref::<EagerFileScanTaskProvider>() {
-        // Named fields, because iceberg-rust leaves empty optional fields out,
-        // which MessagePack's default positional encoding can't represent.
-        return rmp_serde::to_vec_named(eager.groups()).map_err(|error| {
-            exec_datafusion_err!("Failed to encode Iceberg file scan tasks: {error}")
-        });
+    /// Encodes an eager scan's file groups, and any other provider with the
+    /// [`FileScanTaskProviderCodec`] if there is one.
+    fn encode_provider(&self, provider: &dyn FileScanTaskProvider) -> Result<Provider> {
+        let any = provider as &dyn Any;
+        if let Some(eager) = any.downcast_ref::<EagerFileScanTaskProvider>() {
+            // Named fields, because iceberg-rust leaves empty optional fields out,
+            // which MessagePack's default positional encoding can't represent.
+            return rmp_serde::to_vec_named(eager.groups())
+                .map(Provider::Eager)
+                .map_err(|error| {
+                    exec_datafusion_err!(
+                        "Failed to encode Iceberg file scan tasks: {error}"
+                    )
+                });
+        }
+        if let Some(codec) = &self.provider_codec {
+            let mut buf = Vec::new();
+            codec.try_encode(provider, &mut buf)?;
+            return Ok(Provider::Custom(buf));
+        }
+        if any.is::<LazyFileScanTaskProvider>() {
+            return not_impl_err!(
+                "A lazy Iceberg scan can't be encoded, because it lists its files when \
+                 it runs. Set iceberg.execution.eager_file_planning to true to list \
+                 them when the scan is planned"
+            );
+        }
+        not_impl_err!(
+            "This Iceberg scan's file scan task provider can't be encoded without a \
+             FileScanTaskProviderCodec"
+        )
     }
-    if provider.is::<LazyFileScanTaskProvider>() {
-        return not_impl_err!(
-            "A lazy Iceberg scan can't be encoded, because it lists its files when \
-             it runs. Set iceberg.execution.eager_file_planning to true to list \
-             them when the scan is planned"
-        );
-    }
-    not_impl_err!("Only Iceberg scans with eagerly planned files can be encoded")
-}
 
-/// Rebuilds the file groups [`encode_file_scan_tasks`] wrote.
-fn decode_file_scan_tasks(buf: &[u8]) -> Result<EagerFileScanTaskProvider> {
-    let groups: Vec<Vec<FileScanTask>> = rmp_serde::from_slice(buf).map_err(|error| {
-        exec_datafusion_err!("Failed to decode Iceberg file scan tasks: {error}")
-    })?;
-    EagerFileScanTaskProvider::try_new(groups)
+    /// Rebuilds the provider [`Self::encode_provider`] wrote.
+    fn decode_provider(
+        &self,
+        provider: Option<Provider>,
+        ctx: &TaskContext,
+    ) -> Result<Arc<dyn FileScanTaskProvider>> {
+        match provider {
+            Some(Provider::Eager(buf)) => {
+                let groups = rmp_serde::from_slice(&buf).map_err(|error| {
+                    exec_datafusion_err!(
+                        "Failed to decode Iceberg file scan tasks: {error}"
+                    )
+                })?;
+                Ok(Arc::new(EagerFileScanTaskProvider::try_new(groups)?))
+            }
+            Some(Provider::Custom(buf)) => match &self.provider_codec {
+                Some(codec) => codec.try_decode(&buf, ctx),
+                None => exec_err!(
+                    "The encoded Iceberg scan needs a FileScanTaskProviderCodec to \
+                     decode its files"
+                ),
+            },
+            None => exec_err!("The encoded Iceberg scan has no file scan task provider"),
+        }
+    }
 }
 
 impl PhysicalExtensionCodec for IcebergPhysicalCodec {
@@ -296,6 +350,36 @@ pub trait FileIOCodec: Debug + Send + Sync {
     fn try_decode(&self, buf: &[u8], ctx: &TaskContext) -> Result<FileIO>;
 }
 
+/// Encodes a scan's [`FileScanTaskProvider`] for [`IcebergPhysicalCodec`], for
+/// providers other than an [`EagerFileScanTaskProvider`], whose file groups the
+/// codec encodes itself. For example, an engine can encode a provider that
+/// receives its files from a coordinator while the scan runs.
+///
+/// A decoded provider must have the encoded one's [`FileScanTaskProvider::partitioning`],
+/// because the plan above the scan was built for it. Decoding fails if the partition
+/// count differs. A provider with [`Partitioning::Hash`] must also keep its
+/// expressions, because the planner may have left out a repartition that relied
+/// on them.
+///
+/// [`Partitioning::Hash`]: datafusion::physical_plan::Partitioning::Hash
+pub trait FileScanTaskProviderCodec: Debug + Send + Sync {
+    /// Writes into `buf` what [`Self::try_decode`] needs to rebuild `provider`.
+    /// Runs where the plan is encoded.
+    fn try_encode(
+        &self,
+        provider: &dyn FileScanTaskProvider,
+        buf: &mut Vec<u8>,
+    ) -> Result<()>;
+
+    /// Rebuilds the provider from what [`Self::try_encode`] wrote. Runs where the
+    /// plan is decoded, with that session's `ctx`.
+    fn try_decode(
+        &self,
+        buf: &[u8],
+        ctx: &TaskContext,
+    ) -> Result<Arc<dyn FileScanTaskProvider>>;
+}
+
 #[cfg(test)]
 mod tests {
     use datafusion::physical_plan::empty::EmptyExec;
@@ -348,21 +432,27 @@ mod tests {
                 .unwrap_err()
                 .to_string()
         };
-        let scan = |schema| {
-            Some(PlanNode::Scan(IcebergScan {
-                schema,
-                ..Default::default()
-            }))
-        };
         let schema = Schema::empty();
         let input: Arc<dyn ExecutionPlan> =
             Arc::new(EmptyExec::new(Arc::new(schema.clone())));
+        let no_schema = IcebergScan::default();
+        let no_file_io = IcebergScan {
+            schema: Some((&schema).try_into().unwrap()),
+            ..Default::default()
+        };
+        let no_provider = IcebergScan {
+            file_io: Some(FileIo::Serialized(
+                FileIO::new_with_fs().serialize_all().unwrap(),
+            )),
+            ..no_file_io.clone()
+        };
 
         let errors = [
             decode(None, &[]),
-            decode(scan(None), &[input]),
-            decode(scan(None), &[]),
-            decode(scan(Some((&schema).try_into().unwrap())), &[]),
+            decode(Some(PlanNode::Scan(no_schema.clone())), &[input]),
+            decode(Some(PlanNode::Scan(no_schema)), &[]),
+            decode(Some(PlanNode::Scan(no_file_io)), &[]),
+            decode(Some(PlanNode::Scan(no_provider)), &[]),
         ];
 
         assert_eq!(
@@ -372,6 +462,7 @@ mod tests {
                 "Execution error: An Iceberg scan has no inputs, but 1 were decoded",
                 "Execution error: The encoded Iceberg scan has no schema",
                 "Execution error: The encoded Iceberg scan has no storage access",
+                "Execution error: The encoded Iceberg scan has no file scan task provider",
             ]
         );
     }

@@ -50,10 +50,12 @@ pub(super) struct IcebergScan {
     /// How to rebuild the scan's storage access.
     #[prost(oneof = "FileIo", tags = "3, 4")]
     pub(super) file_io: Option<FileIo>,
-    /// The file groups of an `EagerFileScanTaskProvider`, one per partition, as
-    /// MessagePack.
-    #[prost(bytes = "vec", tag = "5")]
-    pub(super) file_scan_tasks: Vec<u8>,
+    /// How to rebuild the scan's file scan task provider.
+    #[prost(oneof = "Provider", tags = "5, 6")]
+    pub(super) provider: Option<Provider>,
+    /// The provider's partition count, which the plan above the scan was built for.
+    #[prost(uint64, tag = "7")]
+    pub(super) partition_count: u64,
 }
 
 #[derive(Clone, PartialEq, Oneof)]
@@ -63,5 +65,16 @@ pub(super) enum FileIo {
     Serialized(Vec<u8>),
     /// From a `FileIOCodec`.
     #[prost(bytes, tag = "4")]
+    Custom(Vec<u8>),
+}
+
+#[derive(Clone, PartialEq, Oneof)]
+pub(super) enum Provider {
+    /// The file groups of an `EagerFileScanTaskProvider`, one per partition, as
+    /// MessagePack.
+    #[prost(bytes, tag = "5")]
+    Eager(Vec<u8>),
+    /// From a `FileScanTaskProviderCodec`.
+    #[prost(bytes, tag = "6")]
     Custom(Vec<u8>),
 }

@@ -21,4 +21,4 @@
 mod physical_codec;
 mod proto;
 
-pub use physical_codec::{FileIOCodec, IcebergPhysicalCodec};
+pub use physical_codec::{FileIOCodec, FileScanTaskProviderCodec, IcebergPhysicalCodec};

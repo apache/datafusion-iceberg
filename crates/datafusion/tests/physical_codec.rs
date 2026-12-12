@@ -22,10 +22,10 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::common::{Result, exec_err};
+use datafusion::common::{Result, exec_datafusion_err, exec_err};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::{ExecutionPlan, collect, displayable};
+use datafusion::physical_plan::{ExecutionPlan, Partitioning, collect, displayable};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::bytes::{
     physical_plan_from_bytes_with_extension_codec,
@@ -34,13 +34,19 @@ use datafusion_proto::bytes::{
 use datafusion_proto::physical_plan::{
     DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
 };
-use futures::TryStreamExt;
+use futures::stream::{self, BoxStream};
+use futures::{StreamExt, TryStreamExt};
 use iceberg::io::FileIO;
 use iceberg::scan::FileScanTask;
 use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
 use iceberg::{Runtime, TableIdent};
-use iceberg_datafusion::codec::{FileIOCodec, IcebergPhysicalCodec};
-use iceberg_datafusion::read::{EagerFileScanTaskProvider, IcebergDataSource};
+use iceberg_datafusion::codec::{
+    FileIOCodec, FileScanTaskProviderCodec, IcebergPhysicalCodec,
+};
+use iceberg_datafusion::read::{
+    EagerFileScanTaskProvider, FileScanTaskProvider, FileScanTaskProviderContext,
+    IcebergDataSource,
+};
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProviderFactory,
 };
@@ -303,6 +309,75 @@ async fn a_file_io_codec_supplies_storage_access_when_decoding() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn a_provider_codec_encodes_other_providers() -> Result<()> {
+    let harness = eager_harness(create_taxi_table().await?, 1).await?;
+    let plan = one_file_per_partition(
+        &harness
+            .physical_plan("SELECT pickup_date FROM taxi")
+            .await?,
+    )?;
+    let codec = IcebergPhysicalCodec::new(Runtime::current())
+        .with_file_scan_task_provider_codec(Arc::new(OneFilePerPartitionCodec));
+
+    let without_provider_codec = IcebergPhysicalCodec::new(Runtime::current());
+    let errors = [
+        without_provider_codec
+            .try_encode(
+                Arc::clone(&plan),
+                &mut Vec::new(),
+                &DefaultPhysicalProtoConverter {},
+            )
+            .unwrap_err(),
+        physical_plan_from_bytes_with_extension_codec(
+            &physical_plan_to_bytes_with_extension_codec(Arc::clone(&plan), &codec)?,
+            &SessionContext::new().task_ctx(),
+            &without_provider_codec,
+        )
+        .unwrap_err(),
+    ];
+    insta::assert_snapshot!(errors.map(|error| error.to_string()).join("\n"), @"
+    This feature is not implemented: This Iceberg scan's file scan task provider can't be encoded without a FileScanTaskProviderCodec
+    Execution error: The encoded Iceberg scan needs a FileScanTaskProviderCodec to decode its files
+    ");
+
+    // Each partition is decoded and run in a session of its own.
+    let mut partitions = Vec::new();
+    for partition in 0..7 {
+        let worker = SessionContext::new().task_ctx();
+        let decoded = round_trip(&plan, &codec, &worker)?;
+        let batches: Vec<_> = decoded.execute(partition, worker)?.try_collect().await?;
+        partitions.push(format!("{partition}: {}", trips_per_day(&batches)?));
+    }
+    insta::assert_snapshot!(partitions.join("\n"), @"
+    0: 2024-01-08 (25000)
+    1: 2024-01-09 (25000)
+    2: 2024-01-10 (25000)
+    3: 2024-01-11 (25000)
+    4: 2024-01-12 (25000)
+    5: 2024-01-13 (25000)
+    6: 2024-01-14 (25000)
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_decoded_provider_keeps_the_partition_count() -> Result<()> {
+    let harness = eager_harness(create_taxi_table().await?, 1).await?;
+    let plan = one_file_per_partition(
+        &harness
+            .physical_plan("SELECT pickup_date FROM taxi")
+            .await?,
+    )?;
+    let codec = IcebergPhysicalCodec::new(Runtime::current())
+        .with_file_scan_task_provider_codec(Arc::new(OnePartitionCodec));
+
+    let error = round_trip(&plan, &codec, &SessionContext::new().task_ctx()).unwrap_err();
+
+    insta::assert_snapshot!(error, @"Execution error: The Iceberg scan was planned with 7 partitions, but its provider decoded with 1");
+    Ok(())
+}
+
 /// A harness over `table` whose sessions list its files while planning, into
 /// `target_partitions` groups.
 async fn eager_harness(
@@ -359,6 +434,18 @@ fn scan(plan: &Arc<dyn ExecutionPlan>) -> &IcebergDataSource {
         .downcast_ref::<DataSourceExec>()
         .and_then(|exec| exec.data_source().downcast_ref::<IcebergDataSource>())
         .unwrap()
+}
+
+/// `plan`'s eager scan, reading one file in each partition from a
+/// [`OneFilePerPartition`] instead.
+fn one_file_per_partition(
+    plan: &Arc<dyn ExecutionPlan>,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    let source = scan(plan);
+    let files = file_groups(source).concat();
+    Ok(DataSourceExec::from_data_source(
+        source.with_file_scan_task_provider(Arc::new(OneFilePerPartition(files)))?,
+    ))
 }
 
 /// The file scan tasks each partition of an eager scan reads.
@@ -426,5 +513,75 @@ impl FileIOCodec for LocalFileIOCodec {
             return exec_err!("Unexpected storage access: {buf:?}");
         }
         Ok(FileIO::new_with_fs())
+    }
+}
+
+/// Reads one file in each partition: a provider an engine supplies, which
+/// [`IcebergPhysicalCodec`] can't encode itself.
+#[derive(Debug)]
+struct OneFilePerPartition(Vec<FileScanTask>);
+
+impl FileScanTaskProvider for OneFilePerPartition {
+    fn partitioning(&self) -> Partitioning {
+        Partitioning::UnknownPartitioning(self.0.len())
+    }
+
+    fn open(
+        self: Arc<Self>,
+        partition: usize,
+        _context: FileScanTaskProviderContext,
+    ) -> Result<BoxStream<'static, Result<FileScanTask>>> {
+        Ok(stream::iter([Ok(self.0[partition].clone())]).boxed())
+    }
+}
+
+/// Encodes a [`OneFilePerPartition`] as its files.
+#[derive(Debug)]
+struct OneFilePerPartitionCodec;
+
+impl FileScanTaskProviderCodec for OneFilePerPartitionCodec {
+    fn try_encode(
+        &self,
+        provider: &dyn FileScanTaskProvider,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        let Some(provider) = (provider as &dyn Any).downcast_ref::<OneFilePerPartition>()
+        else {
+            return exec_err!("Unexpected provider: {provider:?}");
+        };
+        rmp_serde::encode::write_named(buf, &provider.0)
+            .map_err(|error| exec_datafusion_err!("{error}"))
+    }
+
+    fn try_decode(
+        &self,
+        buf: &[u8],
+        _ctx: &TaskContext,
+    ) -> Result<Arc<dyn FileScanTaskProvider>> {
+        let files = rmp_serde::from_slice(buf)
+            .map_err(|error| exec_datafusion_err!("{error}"))?;
+        Ok(Arc::new(OneFilePerPartition(files)))
+    }
+}
+
+/// Decodes every provider as one empty partition, whatever was encoded.
+#[derive(Debug)]
+struct OnePartitionCodec;
+
+impl FileScanTaskProviderCodec for OnePartitionCodec {
+    fn try_encode(
+        &self,
+        provider: &dyn FileScanTaskProvider,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        OneFilePerPartitionCodec.try_encode(provider, buf)
+    }
+
+    fn try_decode(
+        &self,
+        _buf: &[u8],
+        _ctx: &TaskContext,
+    ) -> Result<Arc<dyn FileScanTaskProvider>> {
+        Ok(Arc::new(EagerFileScanTaskProvider::try_new(vec![vec![]])?))
     }
 }
