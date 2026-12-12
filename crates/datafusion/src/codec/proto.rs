@@ -71,7 +71,9 @@ pub(super) enum FileIo {
 #[derive(Clone, PartialEq, Oneof)]
 pub(super) enum Provider {
     /// The file groups of an `EagerFileScanTaskProvider`, one per partition, as
-    /// MessagePack.
+    /// MessagePack through iceberg-rust's serde. Not JSON, in which iceberg-rust's
+    /// values don't round-trip every float, nor a positional format such as
+    /// bincode, which can't represent the empty fields iceberg-rust leaves out.
     #[prost(bytes, tag = "5")]
     Eager(Vec<u8>),
     /// From a `FileScanTaskProviderCodec`.
