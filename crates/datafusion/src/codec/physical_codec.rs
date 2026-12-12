@@ -48,8 +48,8 @@ use crate::write::{IcebergCommitSink, IcebergWriteExec};
 /// whose file scan tasks may have fields this version would silently drop.
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// A [`PhysicalExtensionCodec`] for Iceberg scans, so that a distributed engine
-/// can run them in other processes.
+/// A [`PhysicalExtensionCodec`] for Iceberg scans, for engines that send plans to
+/// other processes, such as distributed engines, or across FFI.
 ///
 /// It encodes a [`DataSourceExec`] over an [`IcebergDataSource`] whose files
 /// come from an [`EagerFileScanTaskProvider`]. Such a scan lists its files once,
@@ -60,7 +60,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// that listing, so they must all run in one process.
 ///
 /// Encoding fails for any other node, so engines compose this codec with their
-/// own in a [`ComposedPhysicalExtensionCodec`].
+/// own in a [`ComposedPhysicalExtensionCodec`]. Put it last there: when no codec
+/// encodes a node, the composed codec returns only the last codec's error, so
+/// this codec's reasons for refusing a node are lost in any other position.
 ///
 /// Reader settings aren't encoded: a decoded scan takes them from the decoding
 /// session, as [`IcebergDataSource::builder`] does.
@@ -296,6 +298,7 @@ pub trait FileIOCodec: Debug + Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use datafusion::physical_plan::empty::EmptyExec;
     use datafusion_proto::physical_plan::DefaultPhysicalProtoConverter;
 
     use super::*;
@@ -324,6 +327,52 @@ mod tests {
                  iceberg-datafusion 0.1.0, but is being decoded by {VERSION}. Run \
                  the same version everywhere"
             )
+        );
+    }
+
+    #[tokio::test]
+    async fn refuses_malformed_nodes() {
+        let codec = IcebergPhysicalCodec::new(Runtime::current());
+        let decode = |node, inputs: &[Arc<dyn ExecutionPlan>]| {
+            let node = IcebergPlanNode {
+                node,
+                version: VERSION.to_string(),
+            };
+            codec
+                .try_decode(
+                    &node.encode_to_vec(),
+                    inputs,
+                    &TaskContext::default(),
+                    &DefaultPhysicalProtoConverter {},
+                )
+                .unwrap_err()
+                .to_string()
+        };
+        let scan = |schema| {
+            Some(PlanNode::Scan(IcebergScan {
+                schema,
+                ..Default::default()
+            }))
+        };
+        let schema = Schema::empty();
+        let input: Arc<dyn ExecutionPlan> =
+            Arc::new(EmptyExec::new(Arc::new(schema.clone())));
+
+        let errors = [
+            decode(None, &[]),
+            decode(scan(None), &[input]),
+            decode(scan(None), &[]),
+            decode(scan(Some((&schema).try_into().unwrap())), &[]),
+        ];
+
+        assert_eq!(
+            errors,
+            [
+                "Execution error: The encoded Iceberg plan node is empty",
+                "Execution error: An Iceberg scan has no inputs, but 1 were decoded",
+                "Execution error: The encoded Iceberg scan has no schema",
+                "Execution error: The encoded Iceberg scan has no storage access",
+            ]
         );
     }
 }

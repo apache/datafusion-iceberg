@@ -15,8 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-//! Encodes this crate's scans, so that distributed engines can run them in other
-//! processes. Requires the `proto` feature.
+//! Encodes this crate's scans, for engines that send plans to other processes or
+//! across FFI. Requires the `proto` feature.
 
 mod physical_codec;
 mod proto;

@@ -94,6 +94,8 @@ The playground config holds `[[catalogs]]` entries with `name`, `type` (`rest` o
 
 The base table provider reports every filter as `Inexact`, so DataFusion re-applies the original filters after the scan. The pushed-down predicate therefore only has to be *implied by* the original filter. It may match extra rows but must never drop a row that matches. Unconvertible parts are dropped: an `AND` keeps whichever side converted, while an `OR` needs both sides. Preserve this soundness rule when extending `predicate.rs`; for example, it is why casts and some NaN arithmetic are deliberately not pushed down. Removing a cast is left to DataFusion's simplifier (`unwrap_cast_in_comparison`), which rewrites a comparison only when the result doesn't change.
 
+When adding state to `IcebergDataSource`, encode it in `IcebergPhysicalCodec` (`codec/`, `proto` feature) and cover it in `tests/physical_codec.rs`; otherwise decoded plans silently drop it.
+
 ### Write path (`IcebergTableProvider::insert_into`)
 
 ```
@@ -109,10 +111,6 @@ input
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
 - **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.
-
-### Distributed execution (`codec/`, `proto` feature)
-
-`IcebergPhysicalCodec` is a `PhysicalExtensionCodec` that distributed engines such as Ballista compose with their own. It encodes eager scans: their file groups as MessagePack, inside prost messages declared by hand in `codec/proto.rs`. A lazy scan is refused: it lists its files when it runs and its partitions share that listing, so a process running one partition would read every file. `FileIOCodec` lets an engine replace how storage access is encoded. Reader settings aren't encoded: a decoded scan takes the decoding session's. Each node records this crate's version, and decoding refuses a node from another version, so the messages may change between versions. Writes, commits and metadata tables aren't encoded yet; encoding them fails with an error that says so.
 
 ### Errors
 
