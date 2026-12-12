@@ -378,11 +378,6 @@ fn scalar_value_to_datum(value: &ScalarValue) -> Option<Datum> {
 /// precision and scale. Returns `None` if Iceberg can't hold it: Arrow allows a
 /// negative scale and a value with more digits than its precision, Iceberg
 /// neither.
-///
-/// TODO: The literal isn't checked against the column's type. iceberg-rust
-/// converts a decimal to `long` by its unscaled value (apache/iceberg-rust#3815),
-/// so a filter that wasn't type-coerced, such as `long_col > 12.34`, is pushed
-/// as `long_col > 1234`. Remove this note once that's fixed.
 fn decimal_to_datum(value: i128, precision: u8, scale: i8) -> Option<Datum> {
     let precision = u32::from(precision);
     let scale = u32::try_from(scale).ok()?;
