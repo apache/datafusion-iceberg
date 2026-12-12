@@ -159,7 +159,13 @@ impl<'a> Append<'a> {
                         .partition_spec_id(key.spec().spec_id());
                 }
                 if !sort_order.is_unsorted() {
-                    data_file.sort_order_id(sort_order.order_id as i32);
+                    let order_id = i32::try_from(sort_order.order_id).map_err(|_| {
+                        exec_datafusion_err!(
+                            "sort order id {} doesn't fit in an int",
+                            sort_order.order_id
+                        )
+                    })?;
+                    data_file.sort_order_id(order_id);
                 }
                 data_files.push(data_file.build().map_err(|e| {
                     exec_datafusion_err!("failed to build a data file: {e}")
@@ -385,6 +391,7 @@ fn sort(
                 return not_impl_err!("fixtures only sort by identity transforms");
             }
             let values = schema
+                .as_struct()
                 .field_by_id(field.source_id)
                 .and_then(|source| batch.column_by_name(&source.name))
                 .ok_or_else(|| {
@@ -461,7 +468,7 @@ mod tests {
     use iceberg::TableIdent;
     use iceberg::spec::{
         Manifest, NestedField, NullOrder, PrimitiveType, Schema, SortDirection,
-        Transform, Type,
+        StructType, Transform, Type,
     };
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
@@ -698,8 +705,16 @@ mod tests {
             .sort_by("id", SortDirection::Descending, NullOrder::Last)
             .create()
             .await?;
-        let ids = Int32Array::from(vec![Some(1), Some(2), None, Some(5), Some(3)]);
-        let categories = StringArray::from(vec!["b", "a", "b", "a", "b"]);
+        let ids =
+            Int32Array::from(vec![Some(1), Some(2), None, Some(5), Some(3), Some(4)]);
+        let categories = StringArray::from(vec![
+            Some("b"),
+            Some("a"),
+            Some("b"),
+            Some("a"),
+            Some("b"),
+            None,
+        ]);
         let files = table
             .append()
             .file(RecordBatch::try_from_iter([
@@ -727,12 +742,47 @@ mod tests {
         assert_eq!(
             categories.iter().zip(ids.iter()).collect::<Vec<_>>(),
             vec![
+                (None, Some(4)),
                 (Some("a"), Some(5)),
                 (Some("a"), Some(2)),
                 (Some("b"), Some(3)),
                 (Some("b"), Some(1)),
                 (Some("b"), None),
             ]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_a_sort_order_on_a_nested_field() -> Result<()> {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let point = StructType::new(vec![
+            NestedField::optional(3, "x", Type::Primitive(PrimitiveType::Int)).into(),
+        ]);
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "point", Type::Struct(point)).into(),
+            ])
+            .build()
+            .map_err(df_err)?;
+        let mut table = fixtures
+            .table(TableIdent::from_strs(["ns", "t"]).map_err(df_err)?, schema)
+            .sort_by("point.x", SortDirection::Ascending, NullOrder::First)
+            .create()
+            .await?;
+        let error = table
+            .append()
+            .file(RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int32Array::from(vec![2, 1])) as _,
+            )])?)
+            .commit()
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not a top-level column"),
+            "{error}"
         );
         Ok(())
     }
