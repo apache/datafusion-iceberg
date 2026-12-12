@@ -827,6 +827,8 @@ mod tests {
                 qux().in_list(vec![lit(1.5), lit(0.0), lit(f64::NAN)], false),
                 qux().in_list(vec![lit(1.5), lit(2.5)], true),
                 qux().in_list(vec![lit(1.5), lit(f64::NAN)], true),
+                qux().in_list(vec![lit(-0.0), lit(f64::NAN)], false),
+                qux().in_list(vec![lit(-0.0)], true),
                 // `NOT` negates an exact conversion only.
                 !qux().eq(lit(1.5)),
                 !qux().lt(lit(1.5)),
@@ -875,6 +877,8 @@ mod tests {
         qux IN ([Float64(1.5), Float64(0), Float64(NaN)]) => ((qux IN (1.5)) OR ((qux >= -0) AND (qux <= 0))) OR (qux IS NAN)
         qux NOT IN ([Float64(1.5), Float64(2.5)]) => (qux NOT IN (1.5, 2.5)) OR (qux IS NAN)
         qux NOT IN ([Float64(1.5), Float64(NaN)]) => (qux NOT IN (1.5)) OR (qux IS NAN)
+        qux IN ([Float64(-0), Float64(NaN)]) => ((qux >= -0) AND (qux <= 0)) OR (qux IS NAN)
+        qux NOT IN ([Float64(-0)]) => ((qux < -0) OR (qux > 0)) OR (qux IS NAN)
         NOT qux = Float64(1.5) => NOT ((qux = 1.5) AND (qux IS NOT NAN))
         NOT qux < Float64(1.5) => not pushed
         ");
