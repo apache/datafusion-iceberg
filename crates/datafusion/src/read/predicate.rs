@@ -1027,6 +1027,9 @@ mod tests {
             (ScalarValue::Decimal128(Some(10_i128.pow(38)), 38, 0), None),
             // iceberg-rust's decimal scale is unsigned.
             (ScalarValue::Decimal128(Some(12), 10, -2), None),
+            // Iceberg's precision is at most 38, and iceberg-rust's at least 1.
+            (ScalarValue::Decimal128(Some(1), 39, 0), None),
+            (ScalarValue::Decimal128(Some(0), 0, 0), None),
             (ScalarValue::Decimal128(None, 10, 2), None),
         ];
         for (value, expected) in cases {
