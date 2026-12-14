@@ -257,6 +257,10 @@ async fn every_field_of_a_file_scan_task_survives_a_round_trip()
             .with_referenced_data_file(Some(
                 "file:///t/data/x=NaN/data.parquet".to_string(),
             ))
+            .with_content_offset(Some(4))
+            .with_content_size_in_bytes(Some(6))
+            .with_record_count(Some(1))
+            .with_key_metadata(Some(Box::from(*b"dkey")))
             .build()?,
         FileScanTaskDeleteFile::builder()
             .with_file_path("file:///t/data/x=NaN/equality-deletes.parquet".to_string())
