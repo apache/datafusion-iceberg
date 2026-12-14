@@ -22,17 +22,21 @@ use std::sync::Arc;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
 use datafusion::arrow::util::display::array_value_to_string;
 use datafusion::arrow::util::pretty::pretty_format_batches;
-use datafusion::common::{Result, exec_datafusion_err, exec_err};
+use datafusion::common::{Result, exec_datafusion_err, exec_err, not_impl_err};
 use datafusion::datasource::source::DataSourceExec;
 use datafusion::execution::TaskContext;
-use datafusion::physical_plan::{ExecutionPlan, Partitioning, collect, displayable};
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::{
+    ExecutionPlan, ExecutionPlanProperties, Partitioning, collect, displayable,
+};
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_proto::bytes::{
     physical_plan_from_bytes_with_extension_codec,
     physical_plan_to_bytes_with_extension_codec,
 };
 use datafusion_proto::physical_plan::{
-    DefaultPhysicalProtoConverter, PhysicalExtensionCodec,
+    ComposedPhysicalExtensionCodec, DefaultPhysicalProtoConverter,
+    PhysicalExtensionCodec, PhysicalProtoConverterExtension,
 };
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
@@ -101,17 +105,8 @@ async fn each_partition_runs_alone_in_its_own_session() -> Result<()> {
         .await?;
     let codec = IcebergPhysicalCodec::new(Runtime::current());
 
-    // As on a distributed engine's workers, each partition is decoded and run
-    // in a session of its own, and reads only its own files.
-    let mut partitions = Vec::new();
-    for partition in 0..3 {
-        let worker = SessionContext::new().task_ctx();
-        let decoded = round_trip(&plan, &codec, &worker)?;
-        let batches: Vec<_> = decoded.execute(partition, worker)?.try_collect().await?;
-        partitions.push(format!("{partition}: {}", trips_per_day(&batches)?));
-    }
-
-    insta::assert_snapshot!(partitions.join("\n"), @"
+    // As on a distributed engine's workers, each partition reads only its own files.
+    insta::assert_snapshot!(run_each_partition_alone(&plan, &codec).await?, @"
     0: 2024-01-08 (25000), 2024-01-11 (25000), 2024-01-14 (25000)
     1: 2024-01-09 (25000), 2024-01-12 (25000)
     2: 2024-01-10 (25000), 2024-01-13 (25000)
@@ -335,7 +330,7 @@ async fn a_lazy_scan_is_encoded_only_by_a_provider_codec() -> Result<()> {
 }
 
 #[tokio::test]
-async fn iceberg_nodes_that_are_not_encoded_yet_say_so() -> Result<()> {
+async fn nodes_the_codec_does_not_encode_say_why() -> Result<()> {
     let table = create_taxi_table().await?;
     let catalog = IcebergCatalogProvider::catalog_builder(table.catalog())
         .build()
@@ -354,10 +349,12 @@ async fn iceberg_nodes_that_are_not_encoded_yet_say_so() -> Result<()> {
         .await?;
     let codec = IcebergPhysicalCodec::new(Runtime::current());
 
+    let other: Arc<dyn ExecutionPlan> = Arc::new(EmptyExec::new(snapshots.schema()));
     let errors = [
         node(&insert, "DataSinkExec"),
         node(&insert, "IcebergWriteExec"),
         node(&snapshots, "DataSourceExec"),
+        &other,
     ]
     .into_iter()
     .map(|node| {
@@ -376,6 +373,59 @@ async fn iceberg_nodes_that_are_not_encoded_yet_say_so() -> Result<()> {
     DataSinkExec: This feature is not implemented: An Iceberg commit can't be encoded yet
     IcebergWriteExec: This feature is not implemented: An Iceberg write can't be encoded yet
     DataSourceExec: This feature is not implemented: An Iceberg metadata table scan can't be encoded yet
+    EmptyExec: This feature is not implemented: EmptyExec isn't an Iceberg plan node
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn composes_with_an_engines_codec_when_placed_last() -> Result<()> {
+    let harness = eager_harness(create_taxi_table().await?, 1).await?;
+    let plan = harness
+        .physical_plan("SELECT COUNT(pickup_date) AS trips FROM taxi")
+        .await?;
+    let iceberg: Arc<dyn PhysicalExtensionCodec> =
+        Arc::new(IcebergPhysicalCodec::new(Runtime::current()));
+    let engine: Arc<dyn PhysicalExtensionCodec> = Arc::new(EngineCodec);
+    let last = ComposedPhysicalExtensionCodec::new(vec![
+        Arc::clone(&engine),
+        Arc::clone(&iceberg),
+    ]);
+
+    let worker = SessionContext::new().task_ctx();
+    let bytes = physical_plan_to_bytes_with_extension_codec(Arc::clone(&plan), &last)?;
+    let decoded = physical_plan_from_bytes_with_extension_codec(&bytes, &worker, &last)?;
+    insta::assert_snapshot!(pretty_format_batches(&collect(decoded, worker).await?)?, @"
+    +--------+
+    | trips  |
+    +--------+
+    | 175000 |
+    +--------+
+    ");
+
+    // A node no codec encodes fails with the last codec's error only, so the
+    // Iceberg codec's reason is lost unless it is last.
+    let lazy = IcebergTestHarness::builder()
+        .with_iceberg_table_factory(IcebergTableProviderFactory::new())
+        .with_table(create_taxi_table().await?)
+        .build()
+        .await?
+        .scan()
+        .await?;
+    let first = ComposedPhysicalExtensionCodec::new(vec![iceberg, engine]);
+    let errors = [&last, &first].map(|codec| {
+        codec
+            .try_encode(
+                Arc::clone(&lazy),
+                &mut Vec::new(),
+                &DefaultPhysicalProtoConverter {},
+            )
+            .unwrap_err()
+            .to_string()
+    });
+    insta::assert_snapshot!(errors.join("\n"), @"
+    This feature is not implemented: A lazy Iceberg scan can't be encoded, because it lists its files when it runs. Set iceberg.execution.eager_file_planning to true to list them when the scan is planned
+    This feature is not implemented: EngineCodec doesn't encode DataSourceExec
     ");
     Ok(())
 }
@@ -445,15 +495,7 @@ async fn a_provider_codec_encodes_other_providers() -> Result<()> {
     Execution error: The encoded Iceberg scan needs a FileScanTaskProviderCodec to decode its files
     ");
 
-    // Each partition is decoded and run in a session of its own.
-    let mut partitions = Vec::new();
-    for partition in 0..7 {
-        let worker = SessionContext::new().task_ctx();
-        let decoded = round_trip(&plan, &codec, &worker)?;
-        let batches: Vec<_> = decoded.execute(partition, worker)?.try_collect().await?;
-        partitions.push(format!("{partition}: {}", trips_per_day(&batches)?));
-    }
-    insta::assert_snapshot!(partitions.join("\n"), @"
+    insta::assert_snapshot!(run_each_partition_alone(&plan, &codec).await?, @"
     0: 2024-01-08 (25000)
     1: 2024-01-09 (25000)
     2: 2024-01-10 (25000)
@@ -514,6 +556,22 @@ fn round_trip(
 ) -> Result<Arc<dyn ExecutionPlan>> {
     let bytes = physical_plan_to_bytes_with_extension_codec(Arc::clone(plan), codec)?;
     physical_plan_from_bytes_with_extension_codec(&bytes, worker, codec)
+}
+
+/// Decodes `plan` and runs each of its partitions in a session of its own, as a
+/// distributed engine's workers do, and returns each partition's trips per day.
+async fn run_each_partition_alone(
+    plan: &Arc<dyn ExecutionPlan>,
+    codec: &IcebergPhysicalCodec,
+) -> Result<String> {
+    let mut partitions = Vec::new();
+    for partition in 0..plan.output_partitioning().partition_count() {
+        let worker = SessionContext::new().task_ctx();
+        let decoded = round_trip(plan, codec, &worker)?;
+        let batches: Vec<_> = decoded.execute(partition, worker)?.try_collect().await?;
+        partitions.push(format!("{partition}: {}", trips_per_day(&batches)?));
+    }
+    Ok(partitions.join("\n"))
 }
 
 /// The first node in `plan` named `name`.
@@ -617,6 +675,31 @@ impl FileIOCodec for LocalFileIOCodec {
             return exec_err!("Unexpected storage access: {buf:?}");
         }
         Ok(FileIO::new_with_fs())
+    }
+}
+
+/// An engine's codec, which encodes none of the nodes here.
+#[derive(Debug)]
+struct EngineCodec;
+
+impl PhysicalExtensionCodec for EngineCodec {
+    fn try_decode(
+        &self,
+        _buf: &[u8],
+        _inputs: &[Arc<dyn ExecutionPlan>],
+        _ctx: &TaskContext,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<Arc<dyn ExecutionPlan>> {
+        exec_err!("EngineCodec decodes nothing")
+    }
+
+    fn try_encode(
+        &self,
+        node: Arc<dyn ExecutionPlan>,
+        _buf: &mut Vec<u8>,
+        _proto_converter: &dyn PhysicalProtoConverterExtension,
+    ) -> Result<()> {
+        not_impl_err!("EngineCodec doesn't encode {}", node.name())
     }
 }
 
