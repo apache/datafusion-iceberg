@@ -446,24 +446,38 @@ mod tests {
             )),
             ..no_file_io.clone()
         };
+        let corrupt_tasks = IcebergScan {
+            provider: Some(Provider::Eager(b"not MessagePack".to_vec())),
+            ..no_provider.clone()
+        };
+        let not_a_node = codec
+            .try_decode(
+                b"not a node",
+                &[],
+                &TaskContext::default(),
+                &DefaultPhysicalProtoConverter {},
+            )
+            .unwrap_err()
+            .to_string();
 
         let errors = [
+            not_a_node,
             decode(None, &[]),
             decode(Some(PlanNode::Scan(no_schema.clone())), &[input]),
             decode(Some(PlanNode::Scan(no_schema)), &[]),
             decode(Some(PlanNode::Scan(no_file_io)), &[]),
             decode(Some(PlanNode::Scan(no_provider)), &[]),
+            decode(Some(PlanNode::Scan(corrupt_tasks)), &[]),
         ];
 
-        assert_eq!(
-            errors,
-            [
-                "Execution error: The encoded Iceberg plan node is empty",
-                "Execution error: An Iceberg scan has no inputs, but 1 were decoded",
-                "Execution error: The encoded Iceberg scan has no schema",
-                "Execution error: The encoded Iceberg scan has no storage access",
-                "Execution error: The encoded Iceberg scan has no file scan task provider",
-            ]
-        );
+        insta::assert_snapshot!(errors.join("\n"), @"
+        Execution error: Failed to decode an Iceberg plan node: failed to decode Protobuf message: invalid wire type value: 6
+        Execution error: The encoded Iceberg plan node is empty
+        Execution error: An Iceberg scan has no inputs, but 1 were decoded
+        Execution error: The encoded Iceberg scan has no schema
+        Execution error: The encoded Iceberg scan has no storage access
+        Execution error: The encoded Iceberg scan has no file scan task provider
+        Execution error: Failed to decode Iceberg file scan tasks: invalid type: integer `110`, expected a sequence
+        ");
     }
 }

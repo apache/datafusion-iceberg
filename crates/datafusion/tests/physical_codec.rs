@@ -16,7 +16,7 @@
 // under the License.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
@@ -36,10 +36,16 @@ use datafusion_proto::physical_plan::{
 };
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
-use iceberg::io::FileIO;
+use iceberg::encryption::kms::MemoryKmsClientFactory;
+use iceberg::io::{FileIO, LocalFsStorageFactory};
+use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::scan::FileScanTask;
-use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
-use iceberg::{Runtime, TableIdent};
+use iceberg::spec::{
+    FormatVersion, NestedField, PrimitiveType, Schema, TableProperties, Type,
+};
+use iceberg::{
+    Catalog, CatalogBuilder, NamespaceIdent, Runtime, TableCreation, TableIdent,
+};
 use iceberg_datafusion::codec::{
     FileIOCodec, FileScanTaskProviderCodec, IcebergPhysicalCodec,
 };
@@ -49,6 +55,7 @@ use iceberg_datafusion::read::{
 };
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProviderFactory,
+    to_datafusion_error,
 };
 use iceberg_datafusion_test_tools::{
     FixtureCatalog, FixtureTable, IcebergTestHarness, create_taxi_table,
@@ -212,7 +219,93 @@ async fn a_decoded_scan_reads_with_the_decoding_sessions_settings() -> Result<()
 }
 
 #[tokio::test]
-async fn a_lazy_scan_is_not_encoded() -> Result<()> {
+async fn a_decoded_scan_reads_an_encrypted_table() -> Result<()> {
+    let directory = tempfile::TempDir::new()?;
+    let kms = MemoryKmsClientFactory::new();
+    kms.add_master_key("master-key")
+        .map_err(to_datafusion_error)?;
+    let catalog = MemoryCatalogBuilder::default()
+        .with_storage_factory(Arc::new(LocalFsStorageFactory))
+        .with_kms_client_factory(Arc::new(kms))
+        .load(
+            "encrypted",
+            HashMap::from([(
+                MEMORY_CATALOG_WAREHOUSE.to_string(),
+                format!("file://{}", directory.path().display()),
+            )]),
+        )
+        .await
+        .map_err(to_datafusion_error)?;
+    let namespace = NamespaceIdent::new("default".to_string());
+    catalog
+        .create_namespace(&namespace, HashMap::new())
+        .await
+        .map_err(to_datafusion_error)?;
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
+        ])
+        .build()
+        .map_err(to_datafusion_error)?;
+    catalog
+        .create_table(
+            &namespace,
+            TableCreation::builder()
+                .name("items".to_string())
+                .schema(schema)
+                .format_version(FormatVersion::V3)
+                .properties([(
+                    TableProperties::PROPERTY_ENCRYPTION_KEY_ID.to_string(),
+                    "master-key".to_string(),
+                )])
+                .build(),
+        )
+        .await
+        .map_err(to_datafusion_error)?;
+    let ctx = SessionContext::new_with_config(
+        SessionConfig::new()
+            .with_option_extension(IcebergDataFusionConfig::default())
+            .set_bool("iceberg.execution.eager_file_planning", true)
+            .with_target_partitions(1),
+    );
+    let provider = IcebergCatalogProvider::catalog_builder(Arc::new(catalog))
+        .build()
+        .await?;
+    ctx.register_catalog("iceberg", Arc::new(provider));
+    ctx.sql("INSERT INTO iceberg.default.items VALUES (1), (2)")
+        .await?
+        .collect()
+        .await?;
+    let plan = ctx
+        .sql("SELECT id FROM iceberg.default.items ORDER BY id")
+        .await?
+        .create_physical_plan()
+        .await?;
+    // Each task carries its file's key, which is all a worker has to decrypt it.
+    let encrypted: Vec<_> = file_groups(scan(&plan))
+        .iter()
+        .flatten()
+        .map(|task| task.key_metadata().is_some())
+        .collect();
+    assert_eq!(encrypted, [true]);
+    let codec = IcebergPhysicalCodec::new(Runtime::current());
+
+    let worker = SessionContext::new().task_ctx();
+    let decoded = round_trip(&plan, &codec, &worker)?;
+
+    insta::assert_snapshot!(pretty_format_batches(&collect(decoded, worker).await?)?, @"
+    +----+
+    | id |
+    +----+
+    | 1  |
+    | 2  |
+    +----+
+    ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lazy_scan_is_encoded_only_by_a_provider_codec() -> Result<()> {
     let harness = IcebergTestHarness::builder()
         .with_iceberg_table_factory(IcebergTableProviderFactory::new())
         .with_table(create_taxi_table().await?)
