@@ -220,16 +220,24 @@ async fn a_lazy_scan_is_not_encoded() -> Result<()> {
         .build()
         .await?;
     let codec = IcebergPhysicalCodec::new(Runtime::current());
+    let lazy = harness.scan().await?;
 
     let error = codec
         .try_encode(
-            harness.scan().await?,
+            Arc::clone(&lazy),
             &mut Vec::new(),
             &DefaultPhysicalProtoConverter {},
         )
         .unwrap_err();
 
     insta::assert_snapshot!(error, @"This feature is not implemented: A lazy Iceberg scan can't be encoded, because it lists its files when it runs. Set iceberg.execution.eager_file_planning to true to list them when the scan is planned");
+
+    // A provider codec gets lazy scans too.
+    let error = IcebergPhysicalCodec::new(Runtime::current())
+        .with_file_scan_task_provider_codec(Arc::new(OneFilePerPartitionCodec))
+        .try_encode(lazy, &mut Vec::new(), &DefaultPhysicalProtoConverter {})
+        .unwrap_err();
+    insta::assert_snapshot!(error, @"Execution error: OneFilePerPartitionCodec encodes only OneFilePerPartition");
     Ok(())
 }
 
@@ -312,13 +320,16 @@ async fn a_file_io_codec_supplies_storage_access_when_decoding() -> Result<()> {
 #[tokio::test]
 async fn a_provider_codec_encodes_other_providers() -> Result<()> {
     let harness = eager_harness(create_taxi_table().await?, 1).await?;
-    let plan = one_file_per_partition(
-        &harness
-            .physical_plan("SELECT pickup_date FROM taxi")
-            .await?,
-    )?;
+    let eager = harness
+        .physical_plan("SELECT pickup_date FROM taxi")
+        .await?;
+    let plan = one_file_per_partition(&eager)?;
     let codec = IcebergPhysicalCodec::new(Runtime::current())
         .with_file_scan_task_provider_codec(Arc::new(OneFilePerPartitionCodec));
+
+    // The codec still encodes eager scans itself.
+    let decoded = round_trip(&eager, &codec, &SessionContext::new().task_ctx())?;
+    assert_eq!(file_groups(scan(&decoded)), file_groups(scan(&eager)));
 
     let without_provider_codec = IcebergPhysicalCodec::new(Runtime::current());
     let errors = [
@@ -547,7 +558,9 @@ impl FileScanTaskProviderCodec for OneFilePerPartitionCodec {
     ) -> Result<()> {
         let Some(provider) = (provider as &dyn Any).downcast_ref::<OneFilePerPartition>()
         else {
-            return exec_err!("Unexpected provider: {provider:?}");
+            return exec_err!(
+                "OneFilePerPartitionCodec encodes only OneFilePerPartition"
+            );
         };
         rmp_serde::encode::write_named(buf, &provider.0)
             .map_err(|error| exec_datafusion_err!("{error}"))
