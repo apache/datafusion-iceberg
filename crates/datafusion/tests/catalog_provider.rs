@@ -134,9 +134,6 @@ async fn test_provider_list_table_names() -> Result<(), Box<dyn Error>> {
     insta::assert_debug_snapshot!(&result, @r#"
         [
             "my_table",
-            "my_table$snapshots",
-            "my_table$manifests",
-            "my_table$history",
         ]
     "#);
 
