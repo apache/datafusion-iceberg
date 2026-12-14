@@ -48,8 +48,7 @@ impl Converted {
 ///
 /// The filters must be type-coerced, as DataFusion's analyzer leaves them: each
 /// literal has the type of the column it's compared with. A literal of another
-/// type can make binding the predicate fail the scan or, for a decimal compared
-/// with a `long` column, skip files wrongly (apache/iceberg-rust#3815).
+/// type can fail to bind.
 pub fn convert_filters_to_predicate(filters: &[Expr]) -> Option<Predicate> {
     filters
         .iter()
