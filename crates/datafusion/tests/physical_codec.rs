@@ -17,6 +17,7 @@
 
 use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
+use std::error::Error;
 use std::sync::Arc;
 
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
@@ -41,11 +42,14 @@ use datafusion_proto::physical_plan::{
 use futures::stream::{self, BoxStream};
 use futures::{StreamExt, TryStreamExt};
 use iceberg::encryption::kms::MemoryKmsClientFactory;
+use iceberg::expr::{Bind, Reference};
 use iceberg::io::{FileIO, LocalFsStorageFactory};
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
-use iceberg::scan::FileScanTask;
+use iceberg::scan::{FileScanTask, FileScanTaskColumnStats, FileScanTaskDeleteFile};
 use iceberg::spec::{
-    FormatVersion, NestedField, PrimitiveType, Schema, TableProperties, Type,
+    DataContentType, DataFileFormat, Datum, FormatVersion, Literal, MappedField,
+    NameMapping, NestedField, NullOrder, PartitionSpec, PrimitiveType, Schema,
+    SortDirection, SortField, SortOrder, Struct, TableProperties, Transform, Type,
 };
 use iceberg::{
     Catalog, CatalogBuilder, NamespaceIdent, Runtime, TableCreation, TableIdent,
@@ -59,7 +63,6 @@ use iceberg_datafusion::read::{
 };
 use iceberg_datafusion::{
     IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProviderFactory,
-    to_datafusion_error,
 };
 use iceberg_datafusion_test_tools::{
     FixtureCatalog, FixtureTable, IcebergTestHarness, create_taxi_table,
@@ -213,12 +216,134 @@ async fn a_decoded_scan_reads_with_the_decoding_sessions_settings() -> Result<()
     Ok(())
 }
 
+/// The taxi table's tasks leave many fields empty, and iceberg-rust's serde
+/// skips empty fields and converts partition values through the partition type.
+/// The floats include NaN and infinity, which JSON wouldn't round-trip, and
+/// -0.0 and a subnormal.
 #[tokio::test]
-async fn a_decoded_scan_reads_an_encrypted_table() -> Result<()> {
+async fn every_field_of_a_file_scan_task_survives_a_round_trip()
+-> Result<(), Box<dyn Error>> {
+    let schema = Arc::new(
+        Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Double))
+                    .into(),
+                NestedField::optional(2, "id", Type::Primitive(PrimitiveType::Long))
+                    .into(),
+            ])
+            .build()?,
+    );
+    let partition_spec = Arc::new(
+        PartitionSpec::builder(schema.clone())
+            .add_partition_field("x", "x", Transform::Identity)?
+            .build()?,
+    );
+    let x = || Reference::new("x");
+    let predicate = x()
+        .greater_than(Datum::double(0.1))
+        .or(x().equal_to(Datum::double(-0.0)))
+        .or(x().less_than(Datum::double(5e-324)))
+        .or(x().is_nan())
+        .bind(schema.clone(), true)?;
+    let deletes = vec![
+        FileScanTaskDeleteFile::builder()
+            .with_file_path("file:///t/data/x=NaN/deletes.parquet".to_string())
+            .with_file_size_in_bytes(10)
+            .with_file_type(DataContentType::PositionDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .with_referenced_data_file(Some(
+                "file:///t/data/x=NaN/data.parquet".to_string(),
+            ))
+            .build()?,
+        FileScanTaskDeleteFile::builder()
+            .with_file_path("file:///t/data/x=NaN/equality-deletes.parquet".to_string())
+            .with_file_size_in_bytes(20)
+            .with_file_type(DataContentType::EqualityDeletes)
+            .with_file_format(DataFileFormat::Parquet)
+            .with_partition_spec_id(0)
+            .with_equality_ids(Some(vec![2]))
+            .build()?,
+    ];
+    let sort_order = SortOrder::builder()
+        .with_order_id(1)
+        .with_sort_field(
+            SortField::builder()
+                .source_id(2)
+                .transform(Transform::Identity)
+                .direction(SortDirection::Descending)
+                .null_order(NullOrder::Last)
+                .build(),
+        )
+        .build(&schema)?;
+    let column_stats = FileScanTaskColumnStats::builder()
+        .with_column_sizes(HashMap::from([(1, 64)]))
+        .with_value_counts(HashMap::from([(1, 10)]))
+        .with_null_value_counts(HashMap::from([(1, 1)]))
+        .with_nan_value_counts(HashMap::from([(1, 2)]))
+        .with_lower_bounds(HashMap::from([(1, Datum::double(-0.0))]))
+        .with_upper_bounds(HashMap::from([(1, Datum::double(f64::INFINITY))]))
+        .build();
+    let task = FileScanTask::builder()
+        .with_file_size_in_bytes(100)
+        .with_start(4)
+        .with_length(90)
+        .with_record_count(Some(10))
+        .with_first_row_id(Some(1000))
+        .with_data_sequence_number(Some(3))
+        .with_data_file_path("file:///t/data/x=NaN/data.parquet".to_string())
+        .with_data_file_format(DataFileFormat::Parquet)
+        .with_schema(schema.clone())
+        .with_project_field_ids(vec![1, 2])
+        .with_predicate(Some(predicate))
+        .with_deletes(deletes)
+        .with_partition(Some(Struct::from_iter([Some(Literal::double(f64::NAN))])))
+        .with_partition_spec(Some(partition_spec.clone()))
+        .with_name_mapping(Some(Arc::new(NameMapping::new(vec![MappedField::new(
+            Some(1),
+            vec!["x".to_string(), "old_x".to_string()],
+            vec![],
+        )]))))
+        .with_unified_partition_type(Some(Arc::new(
+            partition_spec.partition_type(&schema)?,
+        )))
+        .with_sort_order_id(Some(1))
+        .with_sort_order(Some(Arc::new(sort_order)))
+        .with_column_stats(Some(column_stats))
+        .with_case_sensitive(false)
+        .with_key_metadata(Some(Box::from(*b"key")))
+        .build()?;
+    let harness = eager_harness(create_taxi_table().await?, 1).await?;
+    let taxi = harness
+        .physical_plan("SELECT pickup_date FROM taxi")
+        .await?;
+    let plan =
+        with_provider(&taxi, EagerFileScanTaskProvider::try_new(vec![vec![task]])?)?;
+    let codec = IcebergPhysicalCodec::new(Runtime::current());
+
+    let decoded = round_trip(&plan, &codec, &SessionContext::new().task_ctx())?;
+
+    let (decoded, original) = (file_groups(scan(&decoded)), file_groups(scan(&plan)));
+    assert_eq!(decoded, original);
+    // Equality takes -0.0 for 0.0, but their debug output differs.
+    let floats = |groups: &[Vec<FileScanTask>]| {
+        let task = &groups[0][0];
+        format!(
+            "{:?} {:?} {:?}",
+            task.predicate(),
+            task.partition(),
+            task.column_stats()
+        )
+    };
+    assert_eq!(floats(decoded), floats(original));
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_decoded_scan_reads_an_encrypted_table() -> Result<(), Box<dyn Error>> {
     let directory = tempfile::TempDir::new()?;
     let kms = MemoryKmsClientFactory::new();
-    kms.add_master_key("master-key")
-        .map_err(to_datafusion_error)?;
+    kms.add_master_key("master-key")?;
     let catalog = MemoryCatalogBuilder::default()
         .with_storage_factory(Arc::new(LocalFsStorageFactory))
         .with_kms_client_factory(Arc::new(kms))
@@ -229,19 +354,14 @@ async fn a_decoded_scan_reads_an_encrypted_table() -> Result<()> {
                 format!("file://{}", directory.path().display()),
             )]),
         )
-        .await
-        .map_err(to_datafusion_error)?;
+        .await?;
     let namespace = NamespaceIdent::new("default".to_string());
-    catalog
-        .create_namespace(&namespace, HashMap::new())
-        .await
-        .map_err(to_datafusion_error)?;
+    catalog.create_namespace(&namespace, HashMap::new()).await?;
     let schema = Schema::builder()
         .with_fields(vec![
             NestedField::required(1, "id", Type::Primitive(PrimitiveType::Long)).into(),
         ])
-        .build()
-        .map_err(to_datafusion_error)?;
+        .build()?;
     catalog
         .create_table(
             &namespace,
@@ -255,8 +375,7 @@ async fn a_decoded_scan_reads_an_encrypted_table() -> Result<()> {
                 )])
                 .build(),
         )
-        .await
-        .map_err(to_datafusion_error)?;
+        .await?;
     let ctx = SessionContext::new_with_config(
         SessionConfig::new()
             .with_option_extension(IcebergDataFusionConfig::default())
@@ -598,16 +717,23 @@ fn scan(plan: &Arc<dyn ExecutionPlan>) -> &IcebergDataSource {
         .unwrap()
 }
 
+/// `plan`'s Iceberg scan, reading its files from `provider` instead.
+fn with_provider(
+    plan: &Arc<dyn ExecutionPlan>,
+    provider: impl FileScanTaskProvider + 'static,
+) -> Result<Arc<dyn ExecutionPlan>> {
+    Ok(DataSourceExec::from_data_source(
+        scan(plan).with_file_scan_task_provider(Arc::new(provider))?,
+    ))
+}
+
 /// `plan`'s eager scan, reading one file in each partition from a
 /// [`OneFilePerPartition`] instead.
 fn one_file_per_partition(
     plan: &Arc<dyn ExecutionPlan>,
 ) -> Result<Arc<dyn ExecutionPlan>> {
-    let source = scan(plan);
-    let files = file_groups(source).concat();
-    Ok(DataSourceExec::from_data_source(
-        source.with_file_scan_task_provider(Arc::new(OneFilePerPartition(files)))?,
-    ))
+    let files = file_groups(scan(plan)).concat();
+    with_provider(plan, OneFilePerPartition(files))
 }
 
 /// The file scan tasks each partition of an eager scan reads.
