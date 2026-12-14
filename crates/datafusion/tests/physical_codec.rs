@@ -219,7 +219,8 @@ async fn a_decoded_scan_reads_with_the_decoding_sessions_settings() -> Result<()
 /// The taxi table's tasks leave many fields empty, and iceberg-rust's serde
 /// skips empty fields and converts partition values through the partition type.
 /// The floats include NaN and infinity, which JSON wouldn't round-trip, and
-/// -0.0 and a subnormal.
+/// -0.0 and a subnormal. The predicate uses -0.0, `IS NAN` and `IS NOT NAN`, as
+/// pushed-down float filters do.
 #[tokio::test]
 async fn every_field_of_a_file_scan_task_survives_a_round_trip()
 -> Result<(), Box<dyn Error>> {
@@ -244,6 +245,7 @@ async fn every_field_of_a_file_scan_task_survives_a_round_trip()
         .or(x().equal_to(Datum::double(-0.0)))
         .or(x().less_than(Datum::double(5e-324)))
         .or(x().is_nan())
+        .and(x().is_not_nan())
         .bind(schema.clone(), true)?;
     let deletes = vec![
         FileScanTaskDeleteFile::builder()
