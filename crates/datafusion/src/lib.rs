@@ -30,6 +30,8 @@ pub use config::{
 mod error;
 pub use error::*;
 
+pub mod functions;
+
 pub mod metadata;
 pub mod read;
 pub mod table_provider;

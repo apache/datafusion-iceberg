@@ -22,7 +22,7 @@
 
 use datafusion::arrow::array::RecordBatch;
 use datafusion::error::Result;
-use iceberg::arrow::{PROJECTED_PARTITION_VALUE_COLUMN, RecordBatchPartitionSplitter};
+use iceberg::arrow::RecordBatchPartitionSplitter;
 use iceberg::spec::{DataFile, PartitionSpecRef, SchemaRef};
 use iceberg::writer::IcebergWriterBuilder;
 use iceberg::writer::partitioning::PartitioningWriter;
@@ -134,10 +134,12 @@ impl<B: IcebergWriterBuilder> TaskWriter<B> {
             SupportedWriter::Clustered(ClusteredWriter::new(writer_builder))
         };
 
-        // Initialize partition splitter in constructor for partitioned tables
+        // The splitter computes each batch's partition values from its columns,
+        // by their position in the table schema. `IcebergWriteExec::try_new`
+        // checked that the input has the table's columns in that order.
         let partition_splitter = if !partition_spec.is_unpartitioned() {
             Some(
-                RecordBatchPartitionSplitter::try_new_with_precomputed_values(
+                RecordBatchPartitionSplitter::try_new_with_computed_values(
                     schema.clone(),
                     partition_spec.clone(),
                 )
@@ -225,16 +227,7 @@ impl<B: IcebergWriterBuilder> TaskWriter<B> {
             .expect("Partition splitter should be initialized");
         let partitioned_batches = splitter.split(batch).map_err(to_datafusion_error)?;
 
-        // Write each partition. The splitter keeps the precomputed partition
-        // column, which isn't part of the table schema, so drop it before it
-        // reaches the file writer.
-        for (partition_key, mut partition_batch) in partitioned_batches {
-            if let Ok(idx) = partition_batch
-                .schema_ref()
-                .index_of(PROJECTED_PARTITION_VALUE_COLUMN)
-            {
-                partition_batch.remove_column(idx);
-            }
+        for (partition_key, partition_batch) in partitioned_batches {
             writer
                 .write(partition_key, partition_batch)
                 .await
@@ -286,9 +279,7 @@ mod tests {
     use std::collections::HashMap;
     use std::sync::Arc;
 
-    use datafusion::arrow::array::{
-        ArrayRef, Int32Array, RecordBatch, StringArray, StructArray,
-    };
+    use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
     use datafusion::arrow::datatypes::{DataType, Field, Schema};
     use iceberg::io::FileIO;
     use iceberg::spec::{
@@ -344,33 +335,6 @@ mod tests {
                 PARQUET_FIELD_ID_META_KEY.to_string(),
                 "3".to_string(),
             )])),
-        ]))
-    }
-
-    fn create_arrow_schema_with_partition() -> Arc<Schema> {
-        let partition_field = Field::new("region", DataType::Utf8, false).with_metadata(
-            HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "1000".to_string())]),
-        );
-        let partition_struct_field = Field::new(
-            PROJECTED_PARTITION_VALUE_COLUMN,
-            DataType::Struct(vec![partition_field].into()),
-            false,
-        );
-
-        Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int32, false).with_metadata(HashMap::from([(
-                PARQUET_FIELD_ID_META_KEY.to_string(),
-                "1".to_string(),
-            )])),
-            Field::new("name", DataType::Utf8, false).with_metadata(HashMap::from([(
-                PARQUET_FIELD_ID_META_KEY.to_string(),
-                "2".to_string(),
-            )])),
-            Field::new("region", DataType::Utf8, false).with_metadata(HashMap::from([(
-                PARQUET_FIELD_ID_META_KEY.to_string(),
-                "3".to_string(),
-            )])),
-            partition_struct_field,
         ]))
     }
 
@@ -476,7 +440,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = TempDir::new()?;
         let schema = create_test_schema()?;
-        let arrow_schema = create_arrow_schema_with_partition();
+        let arrow_schema = create_arrow_schema();
 
         let partition_spec = Arc::new(
             PartitionSpec::builder(schema.clone())
@@ -493,23 +457,12 @@ mod tests {
         let mut task_writer =
             TaskWriter::try_new(writer_builder, true, schema, partition_spec)?;
 
-        // Create partition column
-        let partition_field = Field::new("region", DataType::Utf8, false).with_metadata(
-            HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "1000".to_string())]),
-        );
-        let partition_values = StringArray::from(vec!["US", "EU", "US", "EU"]);
-        let partition_struct = StructArray::from(vec![(
-            Arc::new(partition_field),
-            Arc::new(partition_values) as ArrayRef,
-        )]);
-
         let batch = RecordBatch::try_new(
             arrow_schema,
             vec![
                 Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
                 Arc::new(StringArray::from(vec!["Alice", "Bob", "Charlie", "Dave"])),
                 Arc::new(StringArray::from(vec!["US", "EU", "US", "EU"])),
-                Arc::new(partition_struct),
             ],
         )?;
 
@@ -528,7 +481,7 @@ mod tests {
     -> Result<(), Box<dyn std::error::Error>> {
         let temp_dir = TempDir::new()?;
         let schema = create_test_schema()?;
-        let arrow_schema = create_arrow_schema_with_partition();
+        let arrow_schema = create_arrow_schema();
 
         let partition_spec = Arc::new(
             PartitionSpec::builder(schema.clone())
@@ -545,16 +498,6 @@ mod tests {
         let mut task_writer =
             TaskWriter::try_new(writer_builder, false, schema, partition_spec)?;
 
-        // Create partition column
-        let partition_field = Field::new("region", DataType::Utf8, false).with_metadata(
-            HashMap::from([(PARQUET_FIELD_ID_META_KEY.to_string(), "1000".to_string())]),
-        );
-        let partition_values = StringArray::from(vec!["ASIA", "ASIA", "EU", "EU"]);
-        let partition_struct = StructArray::from(vec![(
-            Arc::new(partition_field),
-            Arc::new(partition_values) as ArrayRef,
-        )]);
-
         // ClusteredWriter expects data to be pre-sorted by partition
         let batch = RecordBatch::try_new(
             arrow_schema,
@@ -562,7 +505,6 @@ mod tests {
                 Arc::new(Int32Array::from(vec![1, 2, 3, 4])),
                 Arc::new(StringArray::from(vec!["Alice", "Bob", "Charlie", "Dave"])),
                 Arc::new(StringArray::from(vec!["ASIA", "ASIA", "EU", "EU"])),
-                Arc::new(partition_struct),
             ],
         )?;
 
