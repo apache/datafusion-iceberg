@@ -728,7 +728,7 @@ async fn hash_distributes_a_single_input_with_fanout() -> Result<(), Box<dyn Err
     let harness = insert_harness(
         &fixtures,
         [("cat", Transform::Identity)],
-        &[("write.distribution-mode", "hash")],
+        &[("write.distribution-mode", "HASH")],
     )
     .await?;
     harness
@@ -792,6 +792,30 @@ async fn reuses_aggregate_distribution_for_a_mixed_partition_spec()
                       UnionExec
                         DataSourceExec: partitions=1, partition_sizes=[1]
                         DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_none_keeps_input_partitions() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = insert_harness(
+        &fixtures,
+        [("cat", Transform::Identity)],
+        &[("write.distribution-mode", "None")],
+    )
+    .await?;
+    let (plan, _) = harness
+        .query("INSERT INTO iceberg.default.t VALUES (1, 1), (2, 2) UNION ALL VALUES (3, 1), (4, 2)")
+        .await?;
+    insta::assert_snapshot!(plan, @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
+      CoalescePartitionsExec
+        IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+          ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+            UnionExec
+              DataSourceExec: partitions=1, partition_sizes=[1]
+              DataSourceExec: partitions=1, partition_sizes=[1]
     "#);
     Ok(())
 }
