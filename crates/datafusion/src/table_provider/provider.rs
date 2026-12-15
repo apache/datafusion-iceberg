@@ -38,7 +38,6 @@ use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
 use crate::to_datafusion_error;
 use crate::write::commit::IcebergCommitSink;
 use crate::write::exec::IcebergWriteExec;
-use crate::write::project::project_with_partition;
 
 /// A DataFusion provider for an Iceberg base table. The source determines how
 /// to resolve a scan and whether the table can accept an append.
@@ -211,7 +210,6 @@ impl TableProvider for IcebergTableProvider {
             .await
             .map_err(to_datafusion_error)?;
 
-        let input = project_with_partition(input, &table)?;
         let write_plan = Arc::new(IcebergWriteExec::try_new(table.clone(), input)?);
 
         // Merge the outputs of write_plan into one so we can commit all files together

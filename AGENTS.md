@@ -99,20 +99,20 @@ When adding state to `IcebergDataSource`, encode it in `IcebergPhysicalCodec` (`
 ### Write path (`IcebergTableProvider::insert_into`)
 
 ```
-input
- → project_with_partition  partitioned tables only: appends a `_partition` struct column computed by `PartitionExpr`; `IcebergWriteExec::try_new` rejects a partitioned write without it
+input                      for a partitioned table, exactly the table's columns in table order, which `IcebergWriteExec::try_new` checks
  → (optimizer) hash exchange for `write.distribution-mode=hash` or `range` on partitioned tables, if the input needs repartitioning
  → (optimizer) local sort    for `write.datafusion.fanout.enabled=false` on partitioned tables, if the input needs sorting
- → IcebergWriteExec        per partition: `TaskWriter` writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
+ → IcebergWriteExec        per partition: `TaskWriter` computes the partition values, writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
  → CoalescePartitionsExec
  → DataSinkExec            single partition, with an `IcebergCommitSink`: one `fast_append` transaction; outputs a `count` row
 ```
 
 - **`TaskWriter`** uses `UnpartitionedWriter` for unpartitioned tables. Partitioned tables default to `FanoutWriter`, which accepts unsorted rows and keeps multiple files open. Disabling fanout selects `ClusteredWriter`, which writes one partition at a time.
-- **Partition keys.** Use the same expressions for `KeyPartitioned` and the clustered writer's local ordering. Currently these are the top-level identity source columns, plus `_partition` if any non-void field is nested or has a non-identity transform.
+- **Partition values** are computed in `TaskWriter` by iceberg-rust's `RecordBatchPartitionSplitter::try_new_with_computed_values`, which reads the source columns by position. That is safe there because a node's input schema can't change. Don't read columns by position in a `PhysicalExpr`: rules such as `ProjectionPushdown` move it onto other inputs and only rewrite its `Column` children (#35).
+- **Partition keys** (`write/partition.rs`) are the same transforms as DataFusion expressions, used for both `KeyPartitioned` and the clustered writer's local ordering: an identity field is its source column, a nested source is read with `get_field`, a void field has no key, and the other transforms call the functions in `functions.rs`, which wrap iceberg-rust's transforms.
+- **Transform functions** (`functions.rs`) that keep their input's order declare it in `output_ordering`, so input already sorted by a source column needs no sort. DataFusion trusts the declared order and nullability, so a function must fail on a value it can't represent, not return a null or wrapped one.
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
-- **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.
 
 ### Errors
 

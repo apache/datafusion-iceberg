@@ -25,13 +25,11 @@ use datafusion::arrow::datatypes::{
     DataType, Field, Schema as ArrowSchema, SchemaRef as ArrowSchemaRef,
 };
 use datafusion::common::{
-    internal_err, not_impl_err, plan_datafusion_err, plan_err,
-    tree_node::TreeNodeRecursion,
+    internal_err, not_impl_err, plan_err, tree_node::TreeNodeRecursion,
 };
 use datafusion::error::DataFusionError;
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
-use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{
     Distribution, EquivalenceProperties, LexRequirement, OrderingRequirements,
     Partitioning, PhysicalExpr, PhysicalSortRequirement,
@@ -43,10 +41,9 @@ use datafusion::physical_plan::{
     InputDistributionRequirements, PlanProperties, execute_input_stream,
 };
 use futures::StreamExt;
-use iceberg::arrow::{FieldMatchMode, PROJECTED_PARTITION_VALUE_COLUMN};
+use iceberg::arrow::FieldMatchMode;
 use iceberg::spec::{
-    DataFile, DataFileFormat, FormatVersion, StructType, Transform,
-    write_data_files_to_avro,
+    DataFile, DataFileFormat, FormatVersion, StructType, write_data_files_to_avro,
 };
 use iceberg::table::Table;
 use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
@@ -57,6 +54,7 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use uuid::Uuid;
 
+use super::partition::{check_table_layout, partition_keys};
 use super::task_writer::TaskWriter;
 use crate::to_datafusion_error;
 
@@ -99,11 +97,17 @@ impl IcebergWriteExec {
     /// Builds a writer for the rows of `input` using the partition spec and
     /// write properties of `table`.
     ///
-    /// Input columns are matched by name. Partitioned tables also need the
-    /// `_partition` column added by [`project_with_partition`](super::project_with_partition).
-    /// On these tables, `hash` and `range` distribution require all rows for
-    /// each Iceberg partition to reach one write task. Disabling fanout requires
-    /// each task's input to be sorted by partition key.
+    /// Input columns are matched to the table's by name. A partitioned table's
+    /// input must also have the table's columns, in table order, with their
+    /// types, because the writer computes partition values from them by
+    /// position. A column may be non-nullable where the table's is optional.
+    ///
+    /// A partitioned table has one key per non-void partition field: the
+    /// field's transform of its source column, for example
+    /// `[id@0, iceberg_bucket(16, name@1)]` (see [`functions`](crate::functions)).
+    /// `hash` and `range` distribution require rows with equal keys to reach
+    /// one write task. Disabling fanout requires each task's input to be sorted
+    /// by the keys, each ascending or descending.
     ///
     /// DataFusion's physical optimizer enforces these requirements. For direct
     /// execution, the caller must supply an input that already satisfies them.
@@ -111,10 +115,10 @@ impl IcebergWriteExec {
     ///
     /// # Errors
     ///
-    /// Planning fails if a partitioned input lacks `_partition` or a write
-    /// property has an invalid value. `write.datafusion.fanout.enabled` accepts
-    /// `true` and `false`. `write.distribution-mode` accepts `none`, `hash`,
-    /// and `range` (case-insensitive).
+    /// Planning fails if a partitioned table's input has other columns or a
+    /// write property has an invalid value. `write.datafusion.fanout.enabled`
+    /// accepts `true` and `false`. `write.distribution-mode` accepts `none`,
+    /// `hash`, and `range` (case-insensitive).
     pub fn try_new(table: Table, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
         let (required_distribution, required_ordering) =
             Self::partition_requirements(&table, &input)?;
@@ -136,6 +140,8 @@ impl IcebergWriteExec {
         &self.table
     }
 
+    /// The distribution and ordering `input` must have, over the same partition
+    /// keys.
     fn partition_requirements(
         table: &Table,
         input: &Arc<dyn ExecutionPlan>,
@@ -156,32 +162,8 @@ impl IcebergWriteExec {
             return Ok((Distribution::UnspecifiedDistribution, None));
         }
         let input_schema = input.schema();
-        let partition = col(PROJECTED_PARTITION_VALUE_COLUMN, &input_schema).map_err(|_| {
-            plan_datafusion_err!(
-                "Writing partitioned table {} requires a '{PROJECTED_PARTITION_VALUE_COLUMN}' column; add it with project_with_partition",
-                table.identifier()
-            )
-        })?;
-        // An identity field is its source column, so DataFusion can reuse an
-        // existing hash exchange or local ordering on that column. Non-void transforms
-        // and nested sources are represented by the projected Iceberg tuple.
-        let sources = metadata.current_schema().as_struct();
-        let mut keys: Vec<_> = spec
-            .fields()
-            .iter()
-            .filter(|field| field.transform == Transform::Identity)
-            .filter_map(|field| sources.field_by_id(field.source_id))
-            .filter_map(|source| col(&source.name, &input_schema).ok())
-            .collect();
-        // A void field is always null and needs no distribution or ordering key.
-        let non_void_fields = spec
-            .fields()
-            .iter()
-            .filter(|field| field.transform != Transform::Void)
-            .count();
-        if keys.len() < non_void_fields {
-            keys.push(partition);
-        }
+        check_table_layout(metadata.current_schema(), &input_schema)?;
+        let keys = partition_keys(spec, metadata.current_schema(), &input_schema)?;
         let ordering = if fanout {
             None
         } else {
@@ -425,7 +407,7 @@ impl ExecutionPlan for IcebergWriteExec {
         // Get input data
         let data = execute_input_stream(
             Arc::clone(&self.input),
-            self.input.schema(), // input schema may have projected column `_partition`
+            self.input.schema(),
             partition,
             Arc::clone(&context),
         )?;
