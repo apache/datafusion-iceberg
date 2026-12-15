@@ -97,22 +97,20 @@ fn predicate(expr: &Expr) -> Option<Converted> {
         Expr::IsNull(expr) => column(expr)?.is_null(),
         Expr::IsNotNull(expr) => column(expr)?.is_not_null(),
         // Only a simple prefix pattern (`'prefix%'`) is pushed down. Iceberg's
-        // StartsWith is case-sensitive, so ILIKE isn't, and neither is an
-        // explicit ESCAPE clause.
-        // TODO: Support an ESCAPE clause by having `like_prefix` unescape with
-        // that character instead of `\`.
+        // StartsWith is case-sensitive, so ILIKE isn't.
         Expr::Like(Like {
             negated,
             expr,
             pattern,
-            escape_char: None,
+            escape_char,
             case_insensitive: false,
         }) => {
             let datum = literal(pattern)?;
             let PrimitiveLiteral::String(pattern) = datum.literal() else {
                 return None;
             };
-            let prefix = Datum::string(like_prefix(pattern)?);
+            let prefix =
+                Datum::string(like_prefix(pattern, escape_char.unwrap_or('\\'))?);
             let column = column(expr)?;
             if *negated {
                 column.not_starts_with(prefix)
@@ -348,15 +346,15 @@ fn literal(expr: &Expr) -> Option<Datum> {
 }
 
 /// Returns the literal prefix of a `prefix%` LIKE pattern, or `None` for any other
-/// pattern. Without an `ESCAPE` clause, DataFusion and Arrow treat `\` as an escape
-/// character: `\c` matches a literal `c`, and a trailing `\` matches itself. The prefix
-/// is unescaped the same way, and an escaped trailing `%` is not a wildcard.
-fn like_prefix(pattern: &str) -> Option<String> {
+/// pattern. `escape` is the escape character (`\` by default in DataFusion and Arrow):
+/// `<escape>c` matches a literal `c`, so an escaped `%` or `_` is not a wildcard, and
+/// a trailing escape cannot be followed by a wildcard.
+fn like_prefix(pattern: &str, escape: char) -> Option<String> {
     let mut prefix = String::with_capacity(pattern.len());
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
         match c {
-            '\\' => prefix.push(chars.next().unwrap_or('\\')),
+            c if c == escape => prefix.push(chars.next()?),
             '%' => return chars.as_str().is_empty().then_some(prefix),
             '_' => return None,
             c => prefix.push(c),
@@ -1057,10 +1055,48 @@ mod tests {
 
     #[test]
     fn test_predicate_conversion_with_like_escape_clause() {
-        // An explicit ESCAPE clause is not supported
-        let sql = "bar LIKE 'test%' ESCAPE '#'";
-        let predicate = convert_to_iceberg_predicate(sql);
-        assert_eq!(predicate, None);
+        let starts_with = |s| Some(Reference::new("bar").starts_with(Datum::string(s)));
+        let not_starts_with =
+            |s| Some(Reference::new("bar").not_starts_with(Datum::string(s)));
+
+        for (sql, expected) in [
+            ("bar LIKE 'test%' ESCAPE '#'", starts_with("test")),
+            ("bar LIKE '%' ESCAPE '#'", starts_with("")),
+            ("bar LIKE 'a#%b%' ESCAPE '#'", starts_with("a%b")),
+            ("bar LIKE 'a#_b%' ESCAPE '#'", starts_with("a_b")),
+            ("bar LIKE 'a##%' ESCAPE '#'", starts_with("a#")),
+            ("bar LIKE 'a#b%' ESCAPE '#'", starts_with("ab")),
+            ("bar LIKE 'a#%b#_c%' ESCAPE '#'", starts_with("a%b_c")),
+            (r"bar LIKE 'a\%' ESCAPE '#'", starts_with(r"a\")),
+            (r"bar LIKE 'a\b%' ESCAPE '#'", starts_with(r"a\b")),
+            (r"bar LIKE 'a\_b%' ESCAPE '#'", None),
+            ("bar LIKE 'a#%' ESCAPE '#'", None),
+            ("bar LIKE 'a###%' ESCAPE '#'", None),
+            ("bar LIKE 'a#' ESCAPE '#'", None),
+            ("bar LIKE 'a#_b_c%' ESCAPE '#'", None),
+            ("bar LIKE 'a#%b%c' ESCAPE '#'", None),
+            (r"bar LIKE 'a\%b\_c%' ESCAPE '\'", starts_with("a%b_c")),
+            (r"bar LIKE 'a\%' ESCAPE '\'", None),
+            (r"bar LIKE 'a\' ESCAPE '\'", None),
+            (r"bar LIKE 'a\'", None),
+            ("bar LIKE 'a%' ESCAPE '%'", None),
+            ("bar LIKE 'a%%' ESCAPE '%'", None),
+            ("bar LIKE '%' ESCAPE '%'", None),
+            ("bar LIKE 'a_%' ESCAPE '_'", None),
+            ("bar LIKE 'a__%' ESCAPE '_'", starts_with("a_")),
+            ("bar LIKE 'a_%%' ESCAPE '_'", starts_with("a%")),
+            ("bar LIKE 'a_' ESCAPE '_'", None),
+            ("bar NOT LIKE 'a#%b%' ESCAPE '#'", not_starts_with("a%b")),
+            ("bar NOT LIKE 'a#%' ESCAPE '#'", None),
+            (
+                "NOT (bar LIKE 'a#%b%' ESCAPE '#')",
+                Some(!Reference::new("bar").starts_with(Datum::string("a%b"))),
+            ),
+            ("bar ILIKE 'a#%b%' ESCAPE '#'", None),
+            ("bar NOT ILIKE 'a#%b%' ESCAPE '#'", None),
+        ] {
+            assert_eq!(convert_to_iceberg_predicate(sql), expected, "sql: {sql}");
+        }
     }
 
     #[test]

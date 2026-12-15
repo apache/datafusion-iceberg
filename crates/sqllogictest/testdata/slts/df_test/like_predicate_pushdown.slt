@@ -137,3 +137,68 @@ SELECT * FROM default.default.test_unpartitioned_table WHERE name LIKE 'Al\%%'
 ----
 11 Al%x
 9 Al%
+
+# Explicit ESCAPE clause pushdown
+query TT
+EXPLAIN SELECT * FROM default.default.test_unpartitioned_table WHERE name LIKE 'Al\%%' ESCAPE '\'
+----
+logical_plan
+01)Filter: default.default.test_unpartitioned_table.name LIKE Utf8("Al\%%") ESCAPE '\'
+02)--TableScan: default.default.test_unpartitioned_table projection=[id, name], partial_filters=[default.default.test_unpartitioned_table.name LIKE Utf8("Al\%%") ESCAPE '\']
+physical_plan
+01)FilterExec: name@1 LIKE Al\%%
+02)--CooperativeExec
+03)----DataSourceExec: format=iceberg, projection=[id, name], provider=lazy, predicate=name STARTS WITH "Al%"
+
+query IT rowsort
+SELECT * FROM default.default.test_unpartitioned_table WHERE name LIKE 'Al\%%' ESCAPE '\'
+----
+11 Al%x
+9 Al%
+
+query TT
+EXPLAIN SELECT * FROM default.default.test_unpartitioned_table WHERE name NOT LIKE 'Al\%%' ESCAPE '\'
+----
+logical_plan
+01)Filter: default.default.test_unpartitioned_table.name NOT LIKE Utf8("Al\%%") ESCAPE '\'
+02)--TableScan: default.default.test_unpartitioned_table projection=[id, name], partial_filters=[default.default.test_unpartitioned_table.name NOT LIKE Utf8("Al\%%") ESCAPE '\']
+physical_plan
+01)FilterExec: name@1 NOT LIKE Al\%%
+02)--CooperativeExec
+03)----DataSourceExec: format=iceberg, projection=[id, name], provider=lazy, predicate=name NOT STARTS WITH "Al%"
+
+query IT rowsort
+SELECT * FROM default.default.test_unpartitioned_table WHERE name NOT LIKE 'Al\%%' ESCAPE '\'
+----
+1 Alice
+10 Al\b
+2 Bob
+3 Charlie
+5 alice
+6 Albert
+7 Bobby
+8 Carol
+
+# ILIKE with ESCAPE stays unpushed since Iceberg's STARTS WITH is case-sensitive
+query TT
+EXPLAIN SELECT * FROM default.default.test_unpartitioned_table WHERE name ILIKE 'al\%%' ESCAPE '\'
+----
+logical_plan
+01)Filter: default.default.test_unpartitioned_table.name ILIKE Utf8("al\%%") ESCAPE '\'
+02)--TableScan: default.default.test_unpartitioned_table projection=[id, name], partial_filters=[default.default.test_unpartitioned_table.name ILIKE Utf8("al\%%") ESCAPE '\']
+physical_plan
+01)FilterExec: name@1 ILIKE al\%%
+02)--CooperativeExec
+03)----DataSourceExec: format=iceberg, projection=[id, name], provider=lazy
+
+query IT rowsort
+SELECT * FROM default.default.test_unpartitioned_table WHERE name ILIKE 'al\%%' ESCAPE '\'
+----
+11 Al%x
+9 Al%
+
+# DataFusion's physical planner currently rejects escape characters other than `\`.
+# If this starts succeeding after a DataFusion upgrade, replace it with EXPLAIN
+# and result-row checks for custom ESCAPE pushdown.
+query error DataFusion error: Execution error: LIKE does not support escape_char other than the backslash \(\\\)
+SELECT * FROM default.default.test_unpartitioned_table WHERE name LIKE 'Al#%%' ESCAPE '#'
