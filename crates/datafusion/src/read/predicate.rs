@@ -22,7 +22,7 @@ use datafusion::logical_expr::expr::{InList, ScalarFunction};
 use datafusion::logical_expr::{BinaryExpr, Expr, Like, Operator};
 use datafusion::scalar::ScalarValue;
 use iceberg::expr::{BinaryExpression, Predicate, PredicateOperator, Reference};
-use iceberg::spec::{Datum, PrimitiveLiteral, PrimitiveType, Type};
+use iceberg::spec::{Datum, PrimitiveLiteral};
 
 /// A filter converted to an iceberg [`Predicate`].
 enum Converted {
@@ -526,21 +526,8 @@ fn scalar_value_to_datum(value: &ScalarValue) -> Option<Datum> {
 /// precision, which Arrow allows and Iceberg doesn't, and for a negative scale,
 /// which iceberg-rust's `PrimitiveType::Decimal` can't represent.
 fn decimal_to_datum(value: i128, precision: u8, scale: i8) -> Option<Datum> {
-    let precision = u32::from(precision);
     let scale = u32::try_from(scale).ok()?;
-    // `try_from_bytes` reads Iceberg's serialization of a decimal, its unscaled
-    // value in big-endian two's complement, so the value is kept exactly. It
-    // doesn't validate the datum; `to` checks that the value fits the precision.
-    //
-    // TODO: Use `Datum::decimal_from_mantissa` instead if iceberg-rust makes it
-    // public (apache/iceberg-rust#3918). It builds the datum and checks the
-    // precision in one call.
-    let datum = Datum::try_from_bytes(
-        &value.to_be_bytes(),
-        PrimitiveType::Decimal { precision, scale },
-    )
-    .ok()?;
-    datum.to(&Type::decimal(precision, scale).ok()?).ok()
+    Datum::decimal_from_mantissa(value, u32::from(precision), scale).ok()
 }
 
 #[cfg(test)]
