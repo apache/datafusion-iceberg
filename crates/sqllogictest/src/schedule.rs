@@ -23,7 +23,7 @@ use anyhow::{Context, anyhow};
 use serde::{Deserialize, Serialize};
 use tracing::info;
 
-use crate::engine::{EngineConfig, EngineRunner, load_engine_runner};
+use crate::engine::{EngineConfig, EngineRunner, ExecutionMode, load_engine_runner};
 
 /// Raw configuration parsed from the schedule TOML file
 #[derive(Debug, Clone, Deserialize)]
@@ -64,14 +64,18 @@ impl Schedule {
         }
     }
 
-    pub async fn from_file<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
+    /// Loads a schedule whose engines run queries in `mode`.
+    pub async fn from_file<P: AsRef<Path>>(
+        path: P,
+        mode: ExecutionMode,
+    ) -> anyhow::Result<Self> {
         let path_str = path.as_ref().to_string_lossy().to_string();
         let content = read_to_string(path)?;
 
         let config: ScheduleConfig = toml::from_str(&content)
             .with_context(|| format!("Failed to parse schedule file: {path_str}"))?;
 
-        let engines = Self::instantiate_engines(config.engines).await?;
+        let engines = Self::instantiate_engines(config.engines, mode).await?;
 
         Ok(Self::new(engines, config.steps, path_str))
     }
@@ -79,11 +83,12 @@ impl Schedule {
     /// Instantiate engine runners from their configurations
     async fn instantiate_engines(
         configs: HashMap<String, EngineConfig>,
+        mode: ExecutionMode,
     ) -> anyhow::Result<HashMap<String, Box<dyn EngineRunner>>> {
         let mut engines = HashMap::new();
 
         for (name, config) in configs {
-            let engine = load_engine_runner(config).await?;
+            let engine = load_engine_runner(config, mode).await?;
             engines.insert(name, engine);
         }
 

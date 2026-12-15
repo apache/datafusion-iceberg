@@ -18,6 +18,7 @@
 use std::fs;
 use std::path::PathBuf;
 
+use iceberg_sqllogictest::ExecutionMode;
 use iceberg_sqllogictest::schedule::Schedule;
 use libtest_mimic::{Arguments, Trial};
 use tokio::runtime::Handle;
@@ -48,20 +49,26 @@ pub(crate) fn collect_trials(handle: Handle) -> anyhow::Result<Vec<Trial>> {
         schedule_files.len(),
         schedule_files
     );
-    let mut trials = Vec::with_capacity(schedule_files.len());
+    // Every schedule runs twice: as written, and with the plans that read Iceberg
+    // tables sent through the physical codec (see `ExecutionMode::CodecRoundTrip`).
+    let mut trials = Vec::with_capacity(2 * schedule_files.len());
     for schedule_file in schedule_files {
-        let h = handle.clone();
-        let trial_name = format!(
-            "schedule: {}",
-            schedule_file
-                .file_name()
-                .expect("Schedule file should have a name")
-                .to_string_lossy()
-        );
-        let trial = Trial::test(trial_name, move || {
-            Ok(h.block_on(run_schedule(schedule_file.clone()))?)
-        });
-        trials.push(trial);
+        let file_name = schedule_file
+            .file_name()
+            .expect("Schedule file should have a name")
+            .to_string_lossy()
+            .into_owned();
+        for (mode, prefix) in [
+            (ExecutionMode::Local, "schedule"),
+            (ExecutionMode::CodecRoundTrip, "schedule (codec round trip)"),
+        ] {
+            let h = handle.clone();
+            let schedule_file = schedule_file.clone();
+            let trial = Trial::test(format!("{prefix}: {file_name}"), move || {
+                Ok(h.block_on(run_schedule(schedule_file, mode))?)
+            });
+            trials.push(trial);
+        }
     }
     Ok(trials)
 }
@@ -79,8 +86,11 @@ pub(crate) fn collect_schedule_files() -> anyhow::Result<Vec<PathBuf>> {
     Ok(schedule_files)
 }
 
-pub(crate) async fn run_schedule(schedule_file: PathBuf) -> anyhow::Result<()> {
-    let schedules = Schedule::from_file(schedule_file).await?;
+pub(crate) async fn run_schedule(
+    schedule_file: PathBuf,
+    mode: ExecutionMode,
+) -> anyhow::Result<()> {
+    let schedules = Schedule::from_file(schedule_file, mode).await?;
     schedules.run().await?;
 
     Ok(())

@@ -35,7 +35,8 @@ CI runs these checks. Run them and fix any errors before committing; `cargo fmt 
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --all-features
 ```
 
 - The Rust toolchain is pinned to 1.98.1 in `rust-toolchain.toml`. The same version is repeated in `.github/actions/setup-rust/action.yml`, so bump both together.
@@ -109,6 +110,10 @@ input
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
 - **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.
 
+### Distributed execution (`codec/`, `proto` feature)
+
+`IcebergPhysicalCodec` is a `PhysicalExtensionCodec` that distributed engines such as Ballista compose with their own. It encodes eager scans: their file groups as MessagePack, inside prost messages declared by hand in `codec/proto.rs`. A lazy scan is refused: it lists its files when it runs and its partitions share that listing, so a process running one partition would read every file. `FileIOCodec` lets an engine replace how storage access is encoded. Reader settings aren't encoded: a decoded scan takes the decoding session's. Each node records this crate's version, and decoding refuses a node from another version, so the messages may change between versions. Writes, commits and metadata tables aren't encoded yet; encoding them fails with an error that says so. Besides `tests/physical_codec.rs`, every sqllogictest schedule also runs through the codec (see the sqllogictest harness below).
+
 ### Errors
 
 Library code returns `datafusion::error::Result`. Convert iceberg errors with `to_datafusion_error`, which encodes them as `DataFusionError::Context("IcebergError(<Kind>)", Execution(msg))`. `from_datafusion_error` reverses the encoding and keeps the `ErrorKind`. The kind list in `error.rs` is hand-maintained, so a new iceberg `ErrorKind` must be added there or it will round-trip as `Unexpected`.
@@ -116,7 +121,8 @@ Library code returns `datafusion::error::Result`. Convert iceberg errors with `t
 ## sqllogictest harness (`crates/sqllogictest`)
 
 - It's a custom `harness = false` runner using libtest-mimic. Each TOML file in `testdata/schedules/` is one test: it declares engines and ordered `[[steps]]` that point at `.slt` files under `testdata/slts/`. An `.slt` file that no schedule references never runs.
-- Each schedule gets a fresh `SessionContext` (`target_partitions = 4`, information_schema enabled) and a fresh in-memory Iceberg catalog. The catalog is registered as `default` with namespace `default`, so SQL addresses tables as `default.default.<table>`. `datafusion` is the only engine type. The `catalog` setting in a schedule is parsed but ignored.
+- Each schedule gets a fresh `SessionContext` (`target_partitions = 4`, information_schema enabled) and a fresh in-memory Iceberg catalog that writes its files to a temp dir. The catalog is registered as `default` with namespace `default`, so SQL addresses tables as `default.default.<table>`. `datafusion` is the only engine type. The `catalog` setting in a schedule is parsed but ignored.
+- Every schedule runs twice. The second run, `schedule (codec round trip): ...`, plans scans eagerly, encodes each plan that reads an Iceberg table with `IcebergPhysicalCodec`, and decodes and runs it in a fresh session (`engine/codec_round_trip.rs`). Plans with nodes the codec doesn't encode yet run unencoded, and so does `EXPLAIN`, which is planned lazily. When the codec learns to encode a node, remove it from `not_yet_encoded` there.
 - `engine/datafusion.rs` pre-creates the tables SQL can't express yet:
   - `test_partitioned_table`: identity-partitioned on `category`
   - `test_binary_table`

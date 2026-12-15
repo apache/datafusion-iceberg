@@ -19,5 +19,6 @@
 // [Apache Datafusion](https://github.com/apache/datafusion/tree/main/datafusion/sqllogictest)
 
 mod engine;
+pub use engine::ExecutionMode;
 pub mod error;
 pub mod schedule;

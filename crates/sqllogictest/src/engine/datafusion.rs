@@ -23,16 +23,21 @@ use datafusion::catalog::CatalogProvider;
 use datafusion::prelude::{SessionConfig, SessionContext};
 use datafusion_sqllogictest::DataFusion;
 use iceberg::encryption::kms::MemoryKmsClientFactory;
+use iceberg::io::LocalFsStorageFactory;
 use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
 use iceberg::spec::{
     NestedField, PrimitiveType, Schema, TableProperties, Transform, Type,
     UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableCreation};
-use iceberg_datafusion::IcebergCatalogProvider;
+use iceberg_datafusion::{IcebergCatalogProvider, IcebergDataFusionConfig};
 use indicatif::ProgressBar;
+use tempfile::TempDir;
 
-use crate::engine::{DatafusionCatalogConfig, EngineRunner, run_slt_with_runner};
+use crate::engine::codec_round_trip::CodecRoundTrip;
+use crate::engine::{
+    DatafusionCatalogConfig, EngineRunner, ExecutionMode, run_slt_with_runner,
+};
 use crate::error::Result;
 
 const TEST_MASTER_KEY_ID: &str = "test-master-key";
@@ -40,6 +45,12 @@ const TEST_MASTER_KEY_ID: &str = "test-master-key";
 pub struct DataFusionEngine {
     test_data_path: PathBuf,
     session_context: SessionContext,
+    mode: ExecutionMode,
+    /// Where the catalog writes, deleted with the engine. On disk rather than in
+    /// memory, because in-memory files don't survive the codec: a scan decoded in
+    /// [`ExecutionMode::CodecRoundTrip`] gets an empty in-memory store. Both modes
+    /// use it, so that their runs differ only in how plans run.
+    _warehouse: TempDir,
 }
 
 #[async_trait::async_trait]
@@ -48,40 +59,63 @@ impl EngineRunner for DataFusionEngine {
         let ctx = self.session_context.clone();
         let testdata = self.test_data_path.clone();
 
-        let runner = sqllogictest::Runner::new({
-            move || {
-                let ctx = ctx.clone();
-                let testdata = testdata.clone();
-                async move {
-                    // Everything here is owned; no `self` capture.
-                    Ok(DataFusion::new(ctx, testdata, ProgressBar::new(100)))
-                }
+        match self.mode {
+            ExecutionMode::Local => {
+                let runner = sqllogictest::Runner::new({
+                    move || {
+                        let ctx = ctx.clone();
+                        let testdata = testdata.clone();
+                        async move {
+                            // Everything here is owned; no `self` capture.
+                            Ok(DataFusion::new(ctx, testdata, ProgressBar::new(100)))
+                        }
+                    }
+                });
+                run_slt_with_runner(runner, path).await
             }
-        });
-
-        run_slt_with_runner(runner, path).await
+            ExecutionMode::CodecRoundTrip => {
+                let runner = sqllogictest::Runner::new(move || {
+                    let ctx = ctx.clone();
+                    async move { Ok(CodecRoundTrip::new(ctx)) }
+                });
+                run_slt_with_runner(runner, path).await
+            }
+        }
     }
 }
 
 impl DataFusionEngine {
-    pub async fn new(catalog_config: Option<DatafusionCatalogConfig>) -> Result<Self> {
-        let session_config = SessionConfig::new()
+    pub async fn new(
+        catalog_config: Option<DatafusionCatalogConfig>,
+        mode: ExecutionMode,
+    ) -> Result<Self> {
+        let mut session_config = SessionConfig::new()
             .with_target_partitions(4)
             .with_information_schema(true);
+        if mode == ExecutionMode::CodecRoundTrip {
+            // The codec only encodes scans that list their files while planning.
+            let mut iceberg = IcebergDataFusionConfig::default();
+            iceberg.execution.eager_file_planning = true;
+            session_config = session_config.with_option_extension(iceberg);
+        }
         let ctx = SessionContext::new_with_config(session_config);
+        let warehouse = TempDir::new()?;
         ctx.register_catalog(
             "default",
-            Self::create_catalog(catalog_config.as_ref()).await?,
+            Self::create_catalog(catalog_config.as_ref(), warehouse.path()).await?,
         );
 
         Ok(Self {
             test_data_path: PathBuf::from("testdata"),
             session_context: ctx,
+            mode,
+            _warehouse: warehouse,
         })
     }
 
     async fn create_catalog(
         _catalog_config: Option<&DatafusionCatalogConfig>,
+        warehouse: &Path,
     ) -> anyhow::Result<Arc<dyn CatalogProvider>> {
         // TODO: Use catalog_config to load different catalog types via iceberg-catalog-loader
         // See: https://github.com/apache/iceberg-rust/issues/1780
@@ -90,11 +124,12 @@ impl DataFusionEngine {
 
         let catalog = MemoryCatalogBuilder::default()
             .with_kms_client_factory(Arc::new(kms_factory))
+            .with_storage_factory(Arc::new(LocalFsStorageFactory))
             .load(
                 "memory",
                 HashMap::from([(
                     MEMORY_CATALOG_WAREHOUSE.to_string(),
-                    "memory://".to_string(),
+                    warehouse.to_string_lossy().into_owned(),
                 )]),
             )
             .await?;
