@@ -523,8 +523,9 @@ fn scalar_value_to_datum(value: &ScalarValue) -> Option<Datum> {
 
 /// Converts a `Decimal128` literal to an Iceberg decimal with the same value,
 /// precision and scale. Returns `None` for a value with more digits than its
-/// precision, which Arrow allows and Iceberg doesn't, and for a negative scale,
-/// which iceberg-rust's `PrimitiveType::Decimal` can't represent.
+/// precision, which Arrow allows and Iceberg doesn't, for a precision outside 1
+/// to 38, and for a negative scale, which iceberg-rust's `PrimitiveType::Decimal`
+/// can't represent.
 fn decimal_to_datum(value: i128, precision: u8, scale: i8) -> Option<Datum> {
     let scale = u32::try_from(scale).ok()?;
     Datum::decimal_from_mantissa(value, u32::from(precision), scale).ok()
