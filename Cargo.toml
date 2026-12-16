@@ -36,6 +36,7 @@ anyhow = "1.0.72"
 async-trait = "0.1.89"
 datafusion = "56.0.0"
 datafusion-cli = "56.0.0"
+datafusion-proto = { version = "56.0.0", default-features = false }
 iceberg-datafusion = { path = "crates/datafusion" }
 iceberg-datafusion-test-tools = { path = "crates/test-tools" }
 datafusion-sqllogictest = "56.0.0"
