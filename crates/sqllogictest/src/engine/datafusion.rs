@@ -43,8 +43,8 @@ const TEST_MASTER_KEY_ID: &str = "test-master-key";
 pub struct DataFusionEngine {
     test_data_path: PathBuf,
     session_context: SessionContext,
-    /// Keeps the files of the `taxi` table.
-    _taxi: FixtureTable,
+    /// Keeps the files of the `taxi` table, if the schedule asked for it.
+    _taxi: Option<FixtureTable>,
 }
 
 #[async_trait::async_trait]
@@ -69,7 +69,10 @@ impl EngineRunner for DataFusionEngine {
 }
 
 impl DataFusionEngine {
-    pub async fn new(catalog_config: Option<DatafusionCatalogConfig>) -> Result<Self> {
+    pub async fn new(
+        catalog_config: Option<DatafusionCatalogConfig>,
+        taxi: bool,
+    ) -> Result<Self> {
         let session_config = SessionConfig::new()
             .with_target_partitions(4)
             .with_information_schema(true)
@@ -79,7 +82,11 @@ impl DataFusionEngine {
             "default",
             Self::create_catalog(catalog_config.as_ref()).await?,
         );
-        let taxi = Self::register_taxi_table(&ctx).await?;
+        let taxi = if taxi {
+            Some(Self::register_taxi_table(&ctx).await?)
+        } else {
+            None
+        };
 
         Ok(Self {
             test_data_path: PathBuf::from("testdata"),

@@ -45,6 +45,9 @@ pub enum EngineConfig {
     Datafusion {
         #[serde(default)]
         catalog: Option<DatafusionCatalogConfig>,
+        /// Registers the test tools' Taxi table as `taxi`.
+        #[serde(default)]
+        taxi: bool,
     },
 }
 
@@ -55,8 +58,8 @@ pub trait EngineRunner: Send {
 
 pub async fn load_engine_runner(config: EngineConfig) -> Result<Box<dyn EngineRunner>> {
     match config {
-        EngineConfig::Datafusion { catalog } => {
-            Ok(Box::new(DataFusionEngine::new(catalog).await?))
+        EngineConfig::Datafusion { catalog, taxi } => {
+            Ok(Box::new(DataFusionEngine::new(catalog, taxi).await?))
         }
     }
 }
@@ -91,7 +94,13 @@ mod tests {
         let input = r#"type = "datafusion""#;
 
         let config: EngineConfig = toml::from_str(input).unwrap();
-        assert!(matches!(config, EngineConfig::Datafusion { catalog: None }));
+        assert!(matches!(
+            config,
+            EngineConfig::Datafusion {
+                catalog: None,
+                taxi: false
+            }
+        ));
     }
 
     #[test]
@@ -108,7 +117,9 @@ mod tests {
 
         let config: EngineConfig = toml::from_str(input).unwrap();
         match config {
-            EngineConfig::Datafusion { catalog: Some(cat) } => {
+            EngineConfig::Datafusion {
+                catalog: Some(cat), ..
+            } => {
                 assert_eq!(cat.catalog_type, "rest");
                 assert_eq!(
                     cat.props.get("uri"),
@@ -138,7 +149,10 @@ mod tests {
 
     #[tokio::test]
     async fn test_load_datafusion() {
-        let config = EngineConfig::Datafusion { catalog: None };
+        let config = EngineConfig::Datafusion {
+            catalog: None,
+            taxi: false,
+        };
 
         let result = load_engine_runner(config).await;
         assert!(result.is_ok());

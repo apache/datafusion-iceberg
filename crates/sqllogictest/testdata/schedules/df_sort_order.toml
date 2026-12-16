@@ -16,7 +16,7 @@
 # under the License.
 
 [engines]
-df = { type = "datafusion" }
+df = { type = "datafusion", taxi = true }
 
 [[steps]]
 engine = "df"
