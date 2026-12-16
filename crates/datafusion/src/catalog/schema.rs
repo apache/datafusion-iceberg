@@ -446,19 +446,20 @@ mod tests {
             MemTable::try_new(arrow_schema, vec![vec![empty_batch2]]).unwrap();
 
         // Register first table - should succeed
-        let result1 =
-            schema_provider.register_table("dup_table".to_string(), Arc::new(mem_table1));
-        assert!(result1.is_ok());
+        schema_provider
+            .register_table("dup_table".to_string(), Arc::new(mem_table1))
+            .unwrap();
 
-        // Register second table with same name - should fail
-        let result2 =
-            schema_provider.register_table("dup_table".to_string(), Arc::new(mem_table2));
-        assert!(result2.is_err());
-        let err = result2.unwrap_err();
-        assert!(
-            err.to_string().contains("already exists"),
-            "Expected error about table already existing, got: {err}",
-        );
+        // Register second table with same name - should fail. The catalog
+        // rejects it, not the names listed when the namespace was built.
+        let err = schema_provider
+            .register_table("dup_table".to_string(), Arc::new(mem_table2))
+            .unwrap_err();
+        insta::assert_snapshot!(err.to_string(), @r#"
+        IcebergError(TableAlreadyExists)
+        caused by
+        Execution error: TableAlreadyExists => Cannot create table TableIdent { namespace: NamespaceIdent(["test_ns"]), name: "dup_table" }. Table already exists.
+        "#);
     }
 
     #[tokio::test]
