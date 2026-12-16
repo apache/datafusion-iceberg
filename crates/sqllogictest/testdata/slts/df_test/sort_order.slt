@@ -81,7 +81,7 @@ physical_plan
 01)SortPreservingMergeExec: [pickup_at@0 ASC], fetch=5
 02)--SortExec: TopK(fetch=5), expr=[pickup_at@0 ASC], preserve_partitioning=[true]
 03)----FilterExec: trip_distance@1 > 10
-04)------DataSourceExec: format=iceberg, projection=[pickup_at, trip_distance, total_amount], provider=eager, planned_files=7, predicates=[trip_distance > 10]
+04)------DataSourceExec: format=iceberg, projection=[pickup_at, trip_distance, total_amount], provider=eager, planned_files=7, predicates=[(trip_distance > 10) OR (trip_distance IS NAN)]
 
 query PRR
 SELECT pickup_at, trip_distance, total_amount FROM taxi

@@ -148,7 +148,8 @@ impl<'a> Append<'a> {
                 }
             };
             // Built here rather than by iceberg-rust's `DataFileWriter`, which
-            // can't record a sort order.
+            // can't record a sort order:
+            // https://github.com/apache/iceberg-rust/issues/3884
             let mut writer = writer_builder.build();
             writer.write(&partition_key, &batch).await.map_err(df_err)?;
             for mut data_file in writer.close().await.map_err(df_err)? {
@@ -468,10 +469,11 @@ mod tests {
     use iceberg::TableIdent;
     use iceberg::spec::{
         Manifest, NestedField, NullOrder, PrimitiveType, Schema, SortDirection,
-        StructType, Transform, Type,
+        SortField, SortOrder, StructType, Transform, Type,
     };
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
+    use super::sort;
     use crate::error::df_err;
     use crate::{FixtureCatalog, FixtureTable};
 
@@ -750,6 +752,58 @@ mod tests {
                 (Some("b"), None),
             ]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_sort_order_with_a_transform() -> Result<()> {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+            ])
+            .build()
+            .map_err(df_err)?;
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(
+                SortField::builder()
+                    .source_id(1)
+                    .transform(Transform::Bucket(4))
+                    .direction(SortDirection::Ascending)
+                    .null_order(NullOrder::First)
+                    .build(),
+            )
+            .build(&schema)
+            .map_err(df_err)?;
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![2, 1])) as _,
+        )])?;
+        let error = sort(batch, &schema, &sort_order).unwrap_err();
+        assert!(error.to_string().contains("identity transforms"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_a_sort_order_on_a_missing_column() -> Result<()> {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+            ])
+            .build()
+            .map_err(df_err)?;
+        let Err(error) = fixtures
+            .table(TableIdent::from_strs(["ns", "t"]).map_err(df_err)?, schema)
+            .sort_by("missing", SortDirection::Ascending, NullOrder::First)
+            .create()
+            .await
+        else {
+            panic!("created a table sorted by a missing column");
+        };
+        assert!(error.to_string().contains("no such column"), "{error}");
         Ok(())
     }
 
