@@ -314,6 +314,7 @@ async fn every_field_of_a_file_scan_task_survives_a_round_trip()
             partition_spec.partition_type(&schema)?,
         )))
         .with_sort_order_id(Some(1))
+        .with_split_offsets(Some(vec![4, 50]))
         .with_sort_order(Some(Arc::new(sort_order)))
         .with_column_stats(Some(column_stats))
         .with_case_sensitive(false)
