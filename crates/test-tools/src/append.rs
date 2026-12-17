@@ -20,18 +20,20 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use datafusion::arrow::array::{Int64Array, RecordBatch, StringArray, new_null_array};
-use datafusion::arrow::compute::cast;
+use datafusion::arrow::compute::{
+    SortColumn, SortOptions, cast, lexsort_to_indices, take_record_batch,
+};
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
-use datafusion::common::{exec_err, not_impl_err};
+use datafusion::common::{exec_datafusion_err, exec_err, not_impl_err};
 use datafusion::error::Result;
 use datafusion::parquet::file::properties::WriterProperties;
 use iceberg::arrow::{RecordBatchPartitionSplitter, schema_to_arrow_schema};
 use iceberg::spec::{
-    DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH, ManifestListWriter,
-    ManifestWriterBuilder, Operation, Snapshot, SnapshotSummaryCollector, Summary,
-    TableMetadata, UNASSIGNED_SEQUENCE_NUMBER,
+    DataContentType, DataFile, DataFileFormat, FormatVersion, MAIN_BRANCH,
+    ManifestListWriter, ManifestWriterBuilder, NullOrder, Operation, Schema, Snapshot,
+    SnapshotSummaryCollector, SortDirection, SortOrder, Summary, TableMetadata,
+    Transform, UNASSIGNED_SEQUENCE_NUMBER,
 };
-use iceberg::writer::base_writer::data_file_writer::DataFileWriterBuilder;
 use iceberg::writer::base_writer::position_delete_writer::{
     PositionDeleteFileWriterBuilder, position_delete_schema,
 };
@@ -77,9 +79,11 @@ impl<'a> Append<'a> {
     /// Adds one data file containing `batch`.
     ///
     /// Columns are matched to the table's by name and cast to its types.
-    /// Columns of the table that `batch` lacks are null. `batch` must have at
-    /// least one row, and on a partitioned table every row must belong to the
-    /// same partition.
+    /// Columns of the table that `batch` lacks are null. If the table has a
+    /// sort order, the rows are written in that order and the file records
+    /// it, so a row's position in the file can differ from its position in
+    /// `batch`. `batch` must have at least one row, and on a partitioned table
+    /// every row must belong to the same partition.
     pub fn file(mut self, batch: RecordBatch) -> Self {
         self.files.push(batch);
         self
@@ -110,7 +114,7 @@ impl<'a> Append<'a> {
                 .map_err(df_err)?,
             )
         };
-        let writer_builder = DataFileWriterBuilder::new(RollingFileWriterBuilder::new(
+        let writer_builder = RollingFileWriterBuilder::new(
             ParquetWriterBuilder::new(self.writer_properties, schema.clone()),
             // Never roll over, so that each batch is written to one file.
             usize::MAX,
@@ -121,13 +125,14 @@ impl<'a> Append<'a> {
                 None,
                 DataFileFormat::Parquet,
             ),
-        ));
+        );
+        let sort_order = metadata.default_sort_order();
         let mut data_files = Vec::with_capacity(self.files.len());
         for batch in self.files {
             if batch.num_rows() == 0 {
                 return exec_err!("a data file needs at least one row");
             }
-            let batch = conform(&batch, &arrow_schema)?;
+            let batch = sort(conform(&batch, &arrow_schema)?, &schema, sort_order)?;
             let partition_key = match &splitter {
                 None => None,
                 Some(splitter) => {
@@ -142,9 +147,31 @@ impl<'a> Append<'a> {
                     Some(partitions.remove(0).0)
                 }
             };
-            let mut writer = writer_builder.build(partition_key).await.map_err(df_err)?;
-            writer.write(batch).await.map_err(df_err)?;
-            data_files.extend(writer.close().await.map_err(df_err)?);
+            // Built here rather than by iceberg-rust's `DataFileWriter`, which
+            // can't record a sort order:
+            // https://github.com/apache/iceberg-rust/issues/3884
+            let mut writer = writer_builder.build();
+            writer.write(&partition_key, &batch).await.map_err(df_err)?;
+            for mut data_file in writer.close().await.map_err(df_err)? {
+                data_file.content(DataContentType::Data);
+                if let Some(key) = &partition_key {
+                    data_file
+                        .partition(key.data().clone())
+                        .partition_spec_id(key.spec().spec_id());
+                }
+                if !sort_order.is_unsorted() {
+                    let order_id = i32::try_from(sort_order.order_id).map_err(|_| {
+                        exec_datafusion_err!(
+                            "sort order id {} doesn't fit in an int",
+                            sort_order.order_id
+                        )
+                    })?;
+                    data_file.sort_order_id(order_id);
+                }
+                data_files.push(data_file.build().map_err(|e| {
+                    exec_datafusion_err!("failed to build a data file: {e}")
+                })?);
+            }
         }
 
         self.table
@@ -348,6 +375,45 @@ fn conform(batch: &RecordBatch, schema: &ArrowSchemaRef) -> Result<RecordBatch> 
     Ok(RecordBatch::try_new(schema.clone(), columns)?)
 }
 
+/// Returns `batch` with its rows in `sort_order`.
+fn sort(
+    batch: RecordBatch,
+    schema: &Schema,
+    sort_order: &SortOrder,
+) -> Result<RecordBatch> {
+    if sort_order.is_unsorted() {
+        return Ok(batch);
+    }
+    let columns = sort_order
+        .fields
+        .iter()
+        .map(|field| {
+            if field.transform != Transform::Identity {
+                return not_impl_err!("fixtures only sort by identity transforms");
+            }
+            let values = schema
+                .as_struct()
+                .field_by_id(field.source_id)
+                .and_then(|source| batch.column_by_name(&source.name))
+                .ok_or_else(|| {
+                    exec_datafusion_err!(
+                        "cannot sort by field {}: not a top-level column",
+                        field.source_id
+                    )
+                })?;
+            Ok(SortColumn {
+                values: values.clone(),
+                options: Some(SortOptions {
+                    descending: field.direction == SortDirection::Descending,
+                    nulls_first: field.null_order == NullOrder::First,
+                }),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let indices = lexsort_to_indices(&columns, None)?;
+    Ok(take_record_batch(&batch, &indices)?)
+}
+
 /// The `total-*` summary properties paired with the `added-*` ones they accumulate.
 const TOTALS: [(&str, &str); 6] = [
     ("total-data-files", "added-data-files"),
@@ -401,9 +467,13 @@ mod tests {
     use datafusion::error::{DataFusionError, Result};
     use futures::TryStreamExt;
     use iceberg::TableIdent;
-    use iceberg::spec::{Manifest, NestedField, PrimitiveType, Schema, Transform, Type};
+    use iceberg::spec::{
+        Manifest, NestedField, NullOrder, PrimitiveType, Schema, SortDirection,
+        SortField, SortOrder, StructType, Transform, Type,
+    };
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
 
+    use super::sort;
     use crate::error::df_err;
     use crate::{FixtureCatalog, FixtureTable};
 
@@ -482,6 +552,7 @@ mod tests {
             .await?;
         assert_eq!(files.len(), 2);
         assert!(files[0].file_path().contains("/data/category=a/1-"));
+        assert_eq!(files[0].sort_order_id(), None);
         table
             .append()
             .file(batch(vec![4], vec!["a"]))
@@ -611,6 +682,162 @@ mod tests {
             assert_eq!(entry.sequence_number(), None);
             assert_eq!(entry.file_sequence_number, None);
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn sorts_and_records_the_table_sort_order() -> Result<()> {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+                NestedField::optional(
+                    2,
+                    "category",
+                    Type::Primitive(PrimitiveType::String),
+                )
+                .into(),
+            ])
+            .build()
+            .map_err(df_err)?;
+        let mut table = fixtures
+            .table(TableIdent::from_strs(["ns", "t"]).map_err(df_err)?, schema)
+            .sort_by("category", SortDirection::Ascending, NullOrder::First)
+            .sort_by("id", SortDirection::Descending, NullOrder::Last)
+            .create()
+            .await?;
+        let ids =
+            Int32Array::from(vec![Some(1), Some(2), None, Some(5), Some(3), Some(4)]);
+        let categories = StringArray::from(vec![
+            Some("b"),
+            Some("a"),
+            Some("b"),
+            Some("a"),
+            Some("b"),
+            None,
+        ]);
+        let files = table
+            .append()
+            .file(RecordBatch::try_from_iter([
+                ("id", Arc::new(ids) as _),
+                ("category", Arc::new(categories) as _),
+            ])?)
+            .commit()
+            .await?;
+        assert_eq!(files[0].sort_order_id(), Some(1));
+
+        // One file, so the scan returns its rows in the order they were written.
+        let batches: Vec<_> = table
+            .table()
+            .scan()
+            .build()
+            .map_err(df_err)?
+            .to_arrow(Default::default())
+            .await
+            .map_err(df_err)?
+            .try_collect()
+            .await
+            .map_err(df_err)?;
+        let ids = batches[0].column(0).as_primitive::<Int32Type>();
+        let categories = batches[0].column(1).as_string::<i32>();
+        assert_eq!(
+            categories.iter().zip(ids.iter()).collect::<Vec<_>>(),
+            vec![
+                (None, Some(4)),
+                (Some("a"), Some(5)),
+                (Some("a"), Some(2)),
+                (Some("b"), Some(3)),
+                (Some("b"), Some(1)),
+                (Some("b"), None),
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_a_sort_order_with_a_transform() -> Result<()> {
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+            ])
+            .build()
+            .map_err(df_err)?;
+        let sort_order = SortOrder::builder()
+            .with_order_id(1)
+            .with_sort_field(
+                SortField::builder()
+                    .source_id(1)
+                    .transform(Transform::Bucket(4))
+                    .direction(SortDirection::Ascending)
+                    .null_order(NullOrder::First)
+                    .build(),
+            )
+            .build(&schema)
+            .map_err(df_err)?;
+        let batch = RecordBatch::try_from_iter([(
+            "id",
+            Arc::new(Int32Array::from(vec![2, 1])) as _,
+        )])?;
+        let error = sort(batch, &schema, &sort_order).unwrap_err();
+        assert!(error.to_string().contains("identity transforms"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_a_sort_order_on_a_missing_column() -> Result<()> {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "id", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+            ])
+            .build()
+            .map_err(df_err)?;
+        let Err(error) = fixtures
+            .table(TableIdent::from_strs(["ns", "t"]).map_err(df_err)?, schema)
+            .sort_by("missing", SortDirection::Ascending, NullOrder::First)
+            .create()
+            .await
+        else {
+            panic!("created a table sorted by a missing column");
+        };
+        assert!(error.to_string().contains("no such column"), "{error}");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_a_sort_order_on_a_nested_field() -> Result<()> {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let point = StructType::new(vec![
+            NestedField::optional(3, "x", Type::Primitive(PrimitiveType::Int)).into(),
+        ]);
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::optional(1, "x", Type::Primitive(PrimitiveType::Int)).into(),
+                NestedField::optional(2, "point", Type::Struct(point)).into(),
+            ])
+            .build()
+            .map_err(df_err)?;
+        let mut table = fixtures
+            .table(TableIdent::from_strs(["ns", "t"]).map_err(df_err)?, schema)
+            .sort_by("point.x", SortDirection::Ascending, NullOrder::First)
+            .create()
+            .await?;
+        let error = table
+            .append()
+            .file(RecordBatch::try_from_iter([(
+                "x",
+                Arc::new(Int32Array::from(vec![2, 1])) as _,
+            )])?)
+            .commit()
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("not a top-level column"),
+            "{error}"
+        );
         Ok(())
     }
 

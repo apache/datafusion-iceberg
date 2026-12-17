@@ -149,7 +149,10 @@ mod tests {
         assert!(config.engines.contains_key("df"));
         assert!(matches!(
             config.engines["df"],
-            EngineConfig::Datafusion { catalog: None }
+            EngineConfig::Datafusion {
+                catalog: None,
+                taxi: false
+            }
         ));
         assert_eq!(config.steps.len(), 1);
         assert_eq!(config.steps[0].engine, "df");
@@ -200,7 +203,9 @@ mod tests {
         let config: ScheduleConfig = toml::from_str(input).unwrap();
 
         match &config.engines["df"] {
-            EngineConfig::Datafusion { catalog: Some(cat) } => {
+            EngineConfig::Datafusion {
+                catalog: Some(cat), ..
+            } => {
                 assert_eq!(cat.catalog_type, "rest");
                 assert_eq!(
                     cat.props.get("uri"),
