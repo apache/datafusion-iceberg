@@ -28,7 +28,6 @@ Each release is tracked in a GitHub issue, such as [#85](https://github.com/apac
 ## Checklist
 
 - [ ] Prepare `main`
-  - [ ] Merge or close open Dependabot pull requests
   - [ ] Check that the crate can be published
 - [ ] Cut the release branch
   - [ ] Create the release branch and its backport label
@@ -113,8 +112,6 @@ svn commit KEYS -m "Add key for John Doe"
 The examples below release version `0.12.0` from the release branch `branch-0.12`.
 
 ### 1. Prepare `main`
-
-Merge or close the open [Dependabot pull requests](https://github.com/apache/datafusion-iceberg/pulls/app%2Fdependabot), so the release branch starts with current dependencies.
 
 crates.io rejects crates with git dependencies, so every dependency of `iceberg-datafusion` must come from crates.io. In particular, `iceberg` and `iceberg-catalog-rest` in the root `Cargo.toml` must point to a released iceberg-rust version, not a git revision. Check with:
 
@@ -266,15 +263,8 @@ Fix the problems on `main` and backport them to the release branch as in step 3.
 Reply to the vote thread with the `[RESULT]` prefix added to the subject line. For example:
 
 ```
-The vote has passed with <N> +1 votes (<M> binding) and no -1 votes.
-
-Binding +1 votes:
-- <name>
-
-Non-binding +1 votes:
-- <name>
-
-Thank you to all who helped with the release verification.
+The vote has passed with <NUMBER> +1 votes. Thank you to all who helped
+with the release verification.
 ```
 
 ### 7. Finalize the release
@@ -337,25 +327,12 @@ Wait for the pull request to merge and the site to deploy, then check that https
 
 #### Send the announcement
 
-Send the announcement to `dev@datafusion.apache.org`. For example:
+Reply to the vote thread to announce the release. Include:
 
-```
-Subject: [ANNOUNCE] Apache DataFusion Iceberg 0.12.0 released
-
-The Apache DataFusion PMC is pleased to announce the release of
-Apache DataFusion Iceberg 0.12.0.
-
-Notable changes in this release include:
-- <change>
-
-Changelog:
-https://github.com/apache/datafusion-iceberg/blob/0.12.0/dev/changelog/0.12.0.md
-
-Download:
-https://datafusion.apache.org/download
-
-Thank you to everyone who contributed to and verified this release.
-```
+- The release version
+- A link to the changelog, such as https://github.com/apache/datafusion-iceberg/blob/0.12.0/dev/changelog/0.12.0.md
+- A link to the download page, https://datafusion.apache.org/download
+- Thanks to everyone who contributed and voted
 
 ### 12. Post release
 
