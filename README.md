@@ -98,6 +98,14 @@ The workspace uses a pinned `iceberg-rust` Git revision. Applications that
 also depend on Iceberg crates should use the same revision shown in
 [`Cargo.toml`](Cargo.toml) so Cargo uses one Iceberg crate source.
 
+## Run scans in other processes
+
+With the `proto` feature, `iceberg_datafusion::codec::IcebergPhysicalCodec` is a
+DataFusion `PhysicalExtensionCodec` for Iceberg scans, for engines that send
+plans to other processes or across FFI. It encodes scans planned with
+`iceberg.execution.eager_file_planning`; a `FileScanTaskProviderCodec` encodes
+scans whose files come from other providers.
+
 ## Development
 
 The repository's [`rust-toolchain.toml`](rust-toolchain.toml) selects the Rust
@@ -106,7 +114,8 @@ toolchain used by CI. From the repository root, run:
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --locked --all-targets -- -D warnings
-cargo test --workspace --locked
+cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+cargo test --workspace --locked --all-features
 ```
 
 This project is licensed under the Apache License, Version 2.0. See

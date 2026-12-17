@@ -63,10 +63,13 @@ jobs:
         with:
           components: clippy
           cache: "true"
+      # Without features too, since tests only build with all of them.
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
+      - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
       # Ensure the library builds without DataFusion features unified in by
       # workspace dev-dependencies or tooling crates.
       - run: cargo check --locked -p iceberg-datafusion --lib
+      - run: cargo check --locked -p iceberg-datafusion --lib --all-features
       # Ensure the library does not pull DataFusion's SQL stack into its default
       # dependency graph (an opt-in `sql` feature later would remain allowed).
       - name: Check library does not enable SQL
@@ -94,7 +97,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           cache: "true"
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked --all-features
 
   rat:
     name: RAT

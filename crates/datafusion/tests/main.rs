@@ -24,6 +24,8 @@ mod insert_into;
 mod limit_pushdown;
 mod metadata_tables;
 mod page_index;
+#[cfg(feature = "proto")]
+mod physical_codec;
 mod plan_nodes;
 mod projection_pushdown;
 mod scan_metrics;

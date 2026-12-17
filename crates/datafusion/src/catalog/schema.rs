@@ -113,17 +113,13 @@ impl IcebergSchemaProvider {
 
 #[async_trait]
 impl SchemaProvider for IcebergSchemaProvider {
+    /// Lists the tables but not their metadata tables, as Spark, Trino and Flink
+    /// do: `t$snapshots` resolves by name. Listing them would make
+    /// `information_schema` load each table again for every metadata table.
     fn table_names(&self) -> Vec<String> {
         self.tables
             .iter()
-            .flat_map(|entry| {
-                let table_name = entry.key().clone();
-                [table_name.clone()].into_iter().chain(
-                    MetadataTableType::all_types().map(move |metadata_table_name| {
-                        format!("{}${}", table_name, metadata_table_name.as_str())
-                    }),
-                )
-            })
+            .map(|entry| entry.key().clone())
             .collect()
     }
 
