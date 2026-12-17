@@ -330,13 +330,20 @@ mod tests {
 
     #[tokio::test]
     async fn refuses_to_create_a_table_named_like_a_metadata_table() -> Result<()> {
-        let (session, _) = setup().await?;
+        let (session, other_client) = setup().await?;
 
         let error = session
             .sql("CREATE TABLE c.ns.\"t$snapshots\" (id INT NOT NULL)")
             .await
             .unwrap_err();
         insta::assert_snapshot!(error.to_string(), @"Error during planning: Iceberg table name t$snapshots can't contain '$', which marks a metadata table");
+        let namespace = NamespaceIdent::new("ns".to_string());
+        let tables = other_client
+            .fixtures
+            .catalog()
+            .list_tables(&namespace)
+            .await?;
+        assert!(tables.is_empty(), "{tables:?}");
 
         Ok(())
     }
