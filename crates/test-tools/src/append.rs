@@ -264,7 +264,7 @@ impl FixtureTable {
                 .load()
                 .await
                 .map_err(df_err)?;
-            manifests.extend(parent_manifests.consume_entries());
+            manifests.extend(parent_manifests.entries().iter().cloned());
         }
 
         let manifest_list =
