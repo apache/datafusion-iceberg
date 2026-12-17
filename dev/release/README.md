@@ -323,11 +323,11 @@ gh release create 0.12.0 --repo apache/datafusion-iceberg --title "Apache DataFu
 
 ### 11. Announce the release
 
-[ASF policy](https://www.apache.org/legal/release-policy.html#release-announcements) asks release managers to wait at least an hour after step 7 before announcing the release. The announcement must link the project download page.
+Wait at least an hour after step 7 before announcing the release, as the [ASF release policy](https://www.apache.org/legal/release-policy.html#release-announcements) requires.
 
 #### Update the download page
 
-Open a pull request against [apache/datafusion](https://github.com/apache/datafusion) that adds the release to `docs/source/download.md`, replacing the previous DataFusion Iceberg release. [ASF rules for download pages](https://infra.apache.org/release-download-pages.html) require the tarball link to use `closer.lua`, and the signature and checksum links to use `downloads.apache.org`. Do not link `dist.apache.org`.
+Open a pull request against [apache/datafusion](https://github.com/apache/datafusion) that adds the release to `docs/source/download.md`, replacing the previous DataFusion Iceberg release, with these links:
 
 - `https://www.apache.org/dyn/closer.lua/datafusion/datafusion-iceberg-0.12.0/apache-datafusion-iceberg-0.12.0.tar.gz?action=download`
 - `https://downloads.apache.org/datafusion/datafusion-iceberg-0.12.0/apache-datafusion-iceberg-0.12.0.tar.gz.asc`
@@ -337,18 +337,13 @@ Wait for the pull request to merge and the site to deploy, then check that https
 
 #### Send the announcement
 
-Send a plain-text email from your `apache.org` address, which `announce@apache.org` requires, to `dev@datafusion.apache.org`, with `announce@apache.org` in CC. ASF policy asks for a 3-5 line description of the project, because most `announce@apache.org` subscribers don't know it. For example:
+Send the announcement to `dev@datafusion.apache.org`. For example:
 
 ```
 Subject: [ANNOUNCE] Apache DataFusion Iceberg 0.12.0 released
 
 The Apache DataFusion PMC is pleased to announce the release of
 Apache DataFusion Iceberg 0.12.0.
-
-Apache DataFusion Iceberg is a Rust library that lets Apache DataFusion
-query and append to Apache Iceberg tables. It provides catalog and table
-providers that read Iceberg tables with filter pushdown, and an INSERT
-path that writes Parquet data files and commits them as Iceberg snapshots.
 
 Notable changes in this release include:
 - <change>
