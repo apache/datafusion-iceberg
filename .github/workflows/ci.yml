@@ -22,6 +22,8 @@ on:
   push:
     branches:
       - main
+      # Tests a release branch after each backport merges, before an RC is tagged.
+      - "branch-*"
   merge_group:
 
 # Cancel obsolete runs for the same pull request or branch. The five jobs below
