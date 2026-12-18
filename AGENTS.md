@@ -99,18 +99,18 @@ When adding state to `IcebergDataSource`, encode it in `IcebergPhysicalCodec` (`
 ### Write path (`IcebergTableProvider::insert_into`)
 
 ```
-input
- → project_with_partition  partitioned tables only: appends a `_partition` struct column computed by `PartitionExpr`; `IcebergWriteExec::try_new` rejects a partitioned write without it
- → (optimizer) sort        on `_partition` in each write task: IcebergWriteExec requires it for partitioned tables when table property `write.datafusion.fanout.enabled` is false (default: true)
- → IcebergWriteExec        per partition: `TaskWriter` writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
+input                      the table's columns in table order; a column may be non-nullable where the table's is optional (for a partitioned table, `IcebergWriteExec::try_new` checks this)
+ → (optimizer) sort        partitioned tables without fanout (table property `write.datafusion.fanout.enabled`, default: true): IcebergWriteExec requires its input ordered by each partition field's key, e.g. `[id@0, iceberg_bucket(16, name@1)]`, in either direction
+ → IcebergWriteExec        per partition: `TaskWriter` computes the partition values, writes Parquet files and emits Avro-serialized DataFiles in a `data_files: LargeBinary` column
  → CoalescePartitionsExec
  → DataSinkExec            single partition, with an `IcebergCommitSink`: one `fast_append` transaction; outputs a `count` row
 ```
 
 - **`TaskWriter`** picks one of three writers: `UnpartitionedWriter`; `FanoutWriter` (accepts unsorted input, keeps many files open); or `ClusteredWriter` (requires sorted input, which is why `IcebergWriteExec` requires a sort without fanout).
+- **Partition values** are computed in `TaskWriter` by iceberg-rust's `RecordBatchPartitionSplitter::try_new_with_computed_values`, which reads the source columns by their position in the table schema. That is safe only because a node's input schema can't change; don't compute them by position in a `PhysicalExpr`, which rules such as `ProjectionPushdown` move onto other inputs by rewriting its `Column` children (#35).
+- **Partition keys** (`write/partition.rs`) are the same transforms as DataFusion expressions, for the sort: an identity field is its source column, a nested source is read with `get_field`, a void field has no key, and the other transforms call the functions in `functions.rs` (`iceberg_bucket`, `iceberg_truncate`, `iceberg_year`, `iceberg_month`, `iceberg_day`, `iceberg_hour`), which wrap iceberg-rust's transforms. The functions that keep their input's order declare it in `output_ordering`, so input already sorted by a source column needs no sort.
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
-- **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.
 
 ### Errors
 
