@@ -24,7 +24,7 @@ on:
       - main
   merge_group:
 
-# Cancel obsolete runs for the same pull request or branch. The four jobs below
+# Cancel obsolete runs for the same pull request or branch. The five jobs below
 # keep this workflow well below ASF's 15-job recommended concurrency limit.
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
@@ -66,6 +66,22 @@ jobs:
       # Without features too, since tests only build with all of them.
       - run: cargo clippy --workspace --locked --all-targets -- -D warnings
       - run: cargo clippy --workspace --locked --all-targets --all-features -- -D warnings
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          cache: "true"
+      # Ensure the library builds without DataFusion features unified in by
+      # workspace dev-dependencies or tooling crates.
+      - run: cargo check --locked -p iceberg-datafusion --lib --no-default-features
+      - run: cargo check --locked -p iceberg-datafusion --lib --all-features
 
   test:
     name: Test

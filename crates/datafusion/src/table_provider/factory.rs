@@ -190,7 +190,7 @@ fn check_cmd(cmd: &CreateExternalTable) -> Result<&str> {
 ///
 /// # See also
 /// - [`iceberg::NamespaceIdent`]
-/// - [`datafusion::sql::planner::SqlToRel::external_table_to_plan`]
+/// - `datafusion::sql::planner::SqlToRel::external_table_to_plan`
 fn complement_namespace_if_necessary(
     table_name: &TableReference,
 ) -> Cow<'_, TableReference> {
