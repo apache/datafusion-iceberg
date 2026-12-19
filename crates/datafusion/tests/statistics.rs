@@ -153,20 +153,20 @@ mod tests {
         }
         insta::assert_snapshot!(transcript, @"
         SELECT value FROM original.default.items
-        Rows=Exact(6), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) Distinct=Inexact(4) ScanBytes=Exact(48))]
+        Rows=Exact(8), Bytes=Exact(64), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(4) Distinct=Inexact(4) ScanBytes=Exact(64))]
         SELECT value FROM original.default.items LIMIT 2
-        Rows=Exact(2), Bytes=Inexact(16), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) Distinct=Inexact(2) ScanBytes=Inexact(16))]
+        Rows=Exact(2), Bytes=Inexact(16), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(4) Distinct=Inexact(2) ScanBytes=Inexact(16))]
         SELECT value FROM original.default.items WHERE value < 30
         Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(30)) Null=Inexact(1) Distinct=Inexact(3) ScanBytes=Inexact(24))]
         SELECT value FROM original.default.items WHERE value >= 50
         Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(59)) Max=Inexact(Int64(60)) Null=Inexact(1) Distinct=Inexact(2) ScanBytes=Inexact(24))]
         SELECT id, value FROM deleted.default.items
-        Rows=Inexact(6), Bytes=Inexact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Inexact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) ScanBytes=Inexact(48))]
+        Rows=Inexact(8), Bytes=Inexact(128), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10)) Null=Exact(0) ScanBytes=Inexact(64)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(4) ScanBytes=Inexact(64))]
         SELECT value FROM incomplete.default.items
-        Rows=Inexact(8), Bytes=Inexact(64), [(Col[0]: Distinct=Inexact(6) ScanBytes=Inexact(64))]
+        Rows=Inexact(10), Bytes=Inexact(80), [(Col[0]: Distinct=Inexact(6) ScanBytes=Inexact(80))]
         ");
 
-        // Rebuild the assignment in reverse file order with an empty partition.
+        // Put the all-null file first and retain an empty partition.
         let provider = (original.file_scan_task_provider() as &dyn Any)
             .downcast_ref::<EagerFileScanTaskProvider>()
             .unwrap();
@@ -178,6 +178,7 @@ mod tests {
                 .clone()
         };
         let groups = vec![
+            vec![task_for(files[2].file_path())],
             vec![task_for(files[1].file_path())],
             vec![task_for(files[0].file_path())],
             vec![],
@@ -187,10 +188,11 @@ mod tests {
         ))?;
         let assigned: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(assigned);
         insta::assert_snapshot!(harness.source_statistics(&assigned)?, @"
-        all partitions (3): Rows=Exact(6), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) ScanBytes=Exact(48))]
-        partition 0: Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Inexact(Int64(59)) Max=Inexact(Int64(60)) Null=Exact(1) ScanBytes=Exact(24))]
-        partition 1: Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(30)) Null=Exact(1) ScanBytes=Exact(24))]
-        partition 2: Rows=Exact(0), Bytes=Exact(0), [(Col[0]:)]
+        all partitions (4): Rows=Exact(8), Bytes=Exact(64), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(4) ScanBytes=Exact(64))]
+        partition 0: Rows=Exact(2), Bytes=Exact(16), [(Col[0]: Null=Exact(2) ScanBytes=Exact(16))]
+        partition 1: Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Inexact(Int64(59)) Max=Inexact(Int64(60)) Null=Exact(1) ScanBytes=Exact(24))]
+        partition 2: Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(30)) Null=Exact(1) ScanBytes=Exact(24))]
+        partition 3: Rows=Exact(0), Bytes=Exact(0), [(Col[0]:)]
         ");
         Ok(())
     }
@@ -332,12 +334,13 @@ mod tests {
             )
             .create()
             .await?;
-        // Snapshot 1 has two files. Snapshot 2 deletes a null from the first.
-        // Snapshot 3 adds a third file whose writer omitted column metrics.
+        // Snapshot 1 includes a file with only null values. Snapshot 2 deletes a null from the first file.
+        // Snapshot 3 adds a file whose writer omitted column metrics.
         let files = fixture
             .append()
             .file(first)
             .file(items(vec![4, 5, 6], vec![Some(59), None, Some(60)])?)
+            .file(items(vec![9, 10], vec![None, None])?)
             .commit()
             .await?;
         fixture.delete_positions(&[(&files[0], 1)]).await?;
