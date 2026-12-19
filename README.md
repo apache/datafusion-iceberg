@@ -98,6 +98,19 @@ The workspace uses a pinned `iceberg-rust` Git revision. Applications that
 also depend on Iceberg crates should use the same revision shown in
 [`Cargo.toml`](Cargo.toml) so Cargo uses one Iceberg crate source.
 
+## Write distribution
+
+Set the Iceberg table property `write.distribution-mode=hash` to send all rows
+for each Iceberg partition to one write task per insert. This can reduce small
+files when input tasks share a partition key. A hot key can limit write
+parallelism because all its rows go to the same task.
+
+The default, `none`, accepts the input distribution. The writer currently
+treats `range` as `hash`. Support for the table's sort order is tracked in
+[#162](https://github.com/apache/datafusion-iceberg/issues/162). On unpartitioned
+tables, both modes accept the input distribution. Mode names are case-insensitive.
+Unknown modes fail during planning.
+
 ## Run scans in other processes
 
 With the `proto` feature, `iceberg_datafusion::codec::IcebergPhysicalCodec` is a
