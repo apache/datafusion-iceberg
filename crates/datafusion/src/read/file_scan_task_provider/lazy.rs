@@ -30,12 +30,14 @@ use datafusion::prelude::Expr;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::expr::Predicate;
+use iceberg::metadata_columns::is_metadata_column_name;
 use iceberg::scan::{FileScanTask, FileScanTaskStream, TableScan};
 use iceberg::spec::SnapshotRef;
 use iceberg::table::Table;
 
 use super::eager::EagerFileScanTaskProvider;
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
+use super::statistics::snapshot_ndvs;
 use crate::IcebergDataFusionConfig;
 use crate::read::convert_filters_to_predicate;
 use crate::to_datafusion_error;
@@ -56,6 +58,7 @@ pub struct LazyFileScanTaskProvider {
     projection: Vec<String>,
     predicate: Option<Predicate>,
     target_partitions: usize,
+    column_stats_enabled: bool,
 }
 
 /// Sibling state for one execution, initialized when its first reader is polled.
@@ -129,7 +132,12 @@ impl LazyFileScanTaskProvider {
         if groups.is_empty() {
             groups.push(Vec::new());
         }
-        EagerFileScanTaskProvider::try_new(groups)
+        let mut provider = EagerFileScanTaskProvider::try_new(groups)?;
+        if self.column_stats_enabled {
+            provider.snapshot_ndvs =
+                snapshot_ndvs(self.table.metadata(), self.snapshot());
+        }
+        Ok(provider)
     }
 
     /// Table retained for discovery, including its metadata and storage access.
@@ -254,7 +262,24 @@ impl FileScanTaskProviderBuilder {
         }
         // TableScan resolves and retains the snapshot without discovering files.
         // Keep that same scan for execution and its snapshot for statistics.
+        let execution = &IcebergDataFusionConfig::from_config_or_default(
+            self.context.session_config(),
+        )
+        .execution;
+        let column_stats_enabled = execution.column_stats_enabled;
         let mut scan = self.table.scan().select(&projection);
+        if column_stats_enabled {
+            scan = scan.with_column_stats(
+                self.projected_schema
+                    .fields()
+                    .iter()
+                    .filter(|field| {
+                        !field.data_type().is_nested()
+                            && !is_metadata_column_name(field.name())
+                    })
+                    .map(|field| field.name()),
+            );
+        }
         if let Some(snapshot_id) = self.snapshot_id {
             scan = scan.snapshot_id(snapshot_id);
         }
@@ -270,6 +295,7 @@ impl FileScanTaskProviderBuilder {
             snapshot_id: self.snapshot_id,
             predicate: self.predicate,
             target_partitions,
+            column_stats_enabled,
         };
         if IcebergDataFusionConfig::from_config_or_default(self.context.session_config())
             .execution
