@@ -612,7 +612,7 @@ async fn sorts_partitioned_writes_by_partition_without_fanout()
     insta::assert_snapshot!(plan, @r#"
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-        SortExec: expr=[cat@1 ASC], preserve_partitioning=[false]
+        SortExec: expr=[cat@1 ASC NULLS LAST], preserve_partitioning=[false]
           ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
             DataSourceExec: partitions=1, partition_sizes=[1]
     "#);
@@ -645,7 +645,7 @@ async fn sorts_each_input_partition_without_fanout() -> Result<(), Box<dyn Error
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-          SortExec: expr=[cat@1 ASC], preserve_partitioning=[true]
+          SortExec: expr=[cat@1 ASC NULLS LAST], preserve_partitioning=[true]
             ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
               UnionExec
                 DataSourceExec: partitions=1, partition_sizes=[1]
@@ -710,7 +710,7 @@ async fn hash_distributes_writes_by_transformed_partition() -> Result<(), Box<dy
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-          SortExec: expr=[_partition@2 ASC], preserve_partitioning=[true]
+          SortExec: expr=[_partition@2 ASC NULLS LAST], preserve_partitioning=[true]
             RepartitionExec: partitioning=Hash([_partition@2], 16), input_partitions=2
               ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat_trunc) as _partition]
                 UnionExec
@@ -762,13 +762,15 @@ async fn reuses_input_order_with_a_void_partition_field() -> Result<(), Box<dyn 
     )
     .await?;
     let (plan, _) = harness
-        .query(&format!("INSERT INTO iceberg.default.t SELECT * FROM ({ROWS}) ORDER BY column2 ASC NULLS FIRST"))
+        .query(&format!(
+            "INSERT INTO iceberg.default.t SELECT * FROM ({ROWS}) ORDER BY column2 DESC"
+        ))
         .await?;
     insta::assert_snapshot!(plan, @r#"
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
         ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat, id_null) as _partition]
-          SortExec: expr=[column2@1 ASC], preserve_partitioning=[false]
+          SortExec: expr=[column2@1 DESC], preserve_partitioning=[false]
             DataSourceExec: partitions=1, partition_sizes=[1]
     "#);
     Ok(())
@@ -805,7 +807,7 @@ async fn reuses_aggregate_distribution_for_a_mixed_partition_spec()
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-          SortExec: expr=[id@0 ASC, _partition@2 ASC], preserve_partitioning=[true]
+          SortExec: expr=[id@0 ASC NULLS LAST, _partition@2 ASC NULLS LAST], preserve_partitioning=[true]
             ProjectionExec: expr=[id@0 as id, CASE WHEN min(t.cat)@1 IS NOT NULL THEN min(t.cat)@1 ELSE 0 END as cat, iceberg_partition_values(id, cat_trunc) as _partition]
               AggregateExec: mode=FinalPartitioned, gby=[id@0 as id], aggr=[min(t.cat)]
                 RepartitionExec: partitioning=Hash([id@0], 16), input_partitions=2

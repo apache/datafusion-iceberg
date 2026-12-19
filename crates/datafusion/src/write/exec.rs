@@ -33,8 +33,8 @@ use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{
-    Distribution, EquivalenceProperties, LexOrdering, OrderingRequirements, Partitioning,
-    PhysicalExpr, PhysicalSortExpr,
+    Distribution, EquivalenceProperties, LexRequirement, OrderingRequirements,
+    Partitioning, PhysicalExpr, PhysicalSortRequirement,
 };
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -185,8 +185,13 @@ impl IcebergWriteExec {
         let ordering = if fanout {
             None
         } else {
-            LexOrdering::new(keys.iter().cloned().map(PhysicalSortExpr::new_default))
-                .map(Into::into)
+            // The clustered writer needs equal keys together in either direction.
+            LexRequirement::new(
+                keys.iter()
+                    .cloned()
+                    .map(|key| PhysicalSortRequirement::new(key, None)),
+            )
+            .map(Into::into)
         };
         let distribution = match mode {
             WriteDistributionMode::None => Distribution::UnspecifiedDistribution,
