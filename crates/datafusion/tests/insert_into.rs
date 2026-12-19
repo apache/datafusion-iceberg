@@ -838,6 +838,20 @@ async fn rejects_unknown_distribution_mode() -> Result<(), Box<dyn Error>> {
 }
 
 #[tokio::test]
+async fn rejects_unknown_distribution_mode_on_unpartitioned_tables()
+-> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness =
+        insert_harness(&fixtures, [], &[("write.distribution-mode", "hsah")]).await?;
+    let error = harness
+        .physical_plan("INSERT INTO iceberg.default.t VALUES (1, 1)")
+        .await
+        .unwrap_err();
+    insta::assert_snapshot!(error, @"Error during planning: Invalid Iceberg write.distribution-mode 'hsah', expected 'none', 'hash', or 'range'");
+    Ok(())
+}
+
+#[tokio::test]
 async fn plans_range_distribution_like_hash() -> Result<(), Box<dyn Error>> {
     let fixtures = FixtureCatalog::try_new().await?;
     let harness = insert_harness(
