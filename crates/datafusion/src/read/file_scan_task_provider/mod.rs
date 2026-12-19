@@ -17,6 +17,7 @@
 mod eager;
 mod lazy;
 mod provider;
+mod repartition;
 
 pub use eager::EagerFileScanTaskProvider;
 pub use lazy::{FileScanTaskProviderBuilder, LazyFileScanTaskProvider};

@@ -103,6 +103,10 @@ async fn a_decoded_plan_matches_the_original() -> Result<()> {
 #[tokio::test]
 async fn each_partition_runs_alone_in_its_own_session() -> Result<()> {
     let harness = eager_harness(create_taxi_table().await?, 3).await?;
+    // Keep the round-robin file assignment deterministic across Parquet encodings.
+    harness
+        .query("SET datafusion.optimizer.repartition_file_scans = false")
+        .await?;
     let plan = harness
         .physical_plan("SELECT pickup_date FROM taxi")
         .await?;
