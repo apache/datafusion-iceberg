@@ -163,7 +163,7 @@ impl IcebergWriteExec {
             )
         })?;
         // An identity field is its source column, so DataFusion can reuse an
-        // existing hash exchange or local ordering on that column. Transforms
+        // existing hash exchange or local ordering on that column. Non-void transforms
         // and nested sources are represented by the projected Iceberg tuple.
         let sources = metadata.current_schema().as_struct();
         let mut keys: Vec<_> = spec
@@ -173,7 +173,13 @@ impl IcebergWriteExec {
             .filter_map(|field| sources.field_by_id(field.source_id))
             .filter_map(|source| col(&source.name, &input_schema).ok())
             .collect();
-        if keys.len() < spec.fields().len() {
+        // A void field is always null and needs no distribution or ordering key.
+        let non_void_fields = spec
+            .fields()
+            .iter()
+            .filter(|field| field.transform != Transform::Void)
+            .count();
+        if keys.len() < non_void_fields {
             keys.push(partition);
         }
         let ordering = if fanout {

@@ -752,6 +752,28 @@ async fn hash_distributes_a_single_input_with_fanout() -> Result<(), Box<dyn Err
     Ok(())
 }
 
+#[tokio::test]
+async fn reuses_input_order_with_a_void_partition_field() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = insert_harness(
+        &fixtures,
+        [("cat", Transform::Identity), ("id", Transform::Void)],
+        &[("write.datafusion.fanout.enabled", "false")],
+    )
+    .await?;
+    let (plan, _) = harness
+        .query(&format!("INSERT INTO iceberg.default.t SELECT * FROM ({ROWS}) ORDER BY column2 ASC NULLS FIRST"))
+        .await?;
+    insta::assert_snapshot!(plan, @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
+      IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+        ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat, id_null) as _partition]
+          SortExec: expr=[column2@1 ASC], preserve_partitioning=[false]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+    Ok(())
+}
+
 /// The aggregate groups rows by the identity key of a mixed partition spec.
 /// Its exchange also satisfies the writer. The local sort covers both fields.
 #[tokio::test]
