@@ -15,12 +15,14 @@
 // specific language governing permissions and limitations
 // under the License.
 
-use datafusion::arrow::datatypes::{Field, Schema};
+use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::stats::Precision;
-use datafusion::common::{ColumnStatistics, HashMap, ScalarValue, Statistics};
+use datafusion::common::{ColumnStatistics, HashMap, HashSet, ScalarValue, Statistics};
 use iceberg::puffin::APACHE_DATASKETCHES_THETA_V1;
 use iceberg::scan::{FileScanTask, FileScanTaskColumnStats};
-use iceberg::spec::{Datum, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata};
+use iceberg::spec::{
+    Datum, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, Transform,
+};
 
 fn covers_whole_file(task: &FileScanTask) -> bool {
     task.start() == 0 && task.length() == task.file_size_in_bytes()
@@ -123,6 +125,43 @@ fn file_column_statistics(
     }
     .unwrap_or(Precision::Absent);
     column
+}
+
+/// Tighten a snapshot estimate using the domain of the selected files.
+pub(super) fn bounded_ndv<'a>(
+    mut ndv: usize,
+    column: &ColumnStatistics,
+    field_id: i32,
+    tasks: impl Iterator<Item = &'a FileScanTask>,
+) -> usize {
+    if let (Some(min), Some(max)) =
+        (column.min_value.get_value(), column.max_value.get_value())
+        && (min.data_type().is_integer() || min.data_type() == DataType::Date32)
+        && let Some(width) = min.distance(max).and_then(|n| n.checked_add(1))
+    {
+        ndv = ndv.min(width);
+    }
+
+    // Resolve the identity field in each file's own spec. An older spec may
+    // omit it or use a different transform, invalidating the partition cap.
+    let mut values = HashSet::new();
+    for task in tasks {
+        let Some(value) = task.partition_spec().and_then(|spec| {
+            let index = spec.fields().iter().position(|field| {
+                field.source_id == field_id && field.transform == Transform::Identity
+            })?;
+            task.partition()?.fields().get(index)
+        }) else {
+            return ndv;
+        };
+        if let Some(value) = value {
+            values.insert(value);
+            if values.len() >= ndv {
+                return ndv;
+            }
+        }
+    }
+    ndv.min(values.len())
 }
 
 /// Read the estimate from metadata, without opening a Puffin file or merging
