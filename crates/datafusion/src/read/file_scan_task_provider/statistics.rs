@@ -55,25 +55,35 @@ pub(super) fn column_statistics<'a>(
         let Some(metrics) = metrics else {
             return Statistics::unknown_column(schema);
         };
-        for (column, field) in columns.iter_mut().zip(schema.fields()) {
-            let next = file_column_statistics(task, metrics, field);
+        for ((column, all_null_so_far), field) in columns.iter_mut().zip(schema.fields())
+        {
+            let (next, all_null) = file_column_statistics(task, metrics, field);
             column.null_count = column.null_count.add(&next.null_count);
-            column.min_value = column.min_value.min(&next.min_value);
-            column.max_value = column.max_value.max(&next.max_value);
+            // Only files that can contain non-null values contribute bounds.
+            if !all_null {
+                if *all_null_so_far {
+                    column.min_value = next.min_value;
+                    column.max_value = next.max_value;
+                    *all_null_so_far = false;
+                } else {
+                    column.min_value = column.min_value.min(&next.min_value);
+                    column.max_value = column.max_value.max(&next.max_value);
+                }
+            }
             column.byte_size = column.byte_size.add(&next.byte_size);
         }
     }
-    columns
+    columns.into_iter().map(|(column, _)| column).collect()
 }
 
 fn file_column_statistics(
     task: &FileScanTask,
     metrics: &FileScanTaskColumnStats,
     field: &Field,
-) -> ColumnStatistics {
+) -> (ColumnStatistics, bool) {
     let mut column = ColumnStatistics::new_unknown();
     let Some(id) = task.schema().field_id_by_name(field.name()) else {
-        return column;
+        return (column, false);
     };
     // Filtering can reduce a positive file count, but zero stays exact.
     let count_precision = |value| {
@@ -83,15 +93,19 @@ fn file_column_statistics(
             Precision::Inexact(value)
         }
     };
-    column.null_count = metrics
-        .null_value_counts()
-        .get(&id)
-        .and_then(|value| usize::try_from(*value).ok())
+    let nulls = metrics.null_value_counts().get(&id).copied();
+    // Compare file-level counts before accounting for row predicates or deletes.
+    let all_null = !field.data_type().is_nested()
+        && nulls.is_some_and(|count| Some(count) == task.record_count());
+    column.null_count = nulls
+        .and_then(|value| usize::try_from(value).ok())
         .map(count_precision)
         .unwrap_or(Precision::Absent);
     // Iceberg bounds exclude NaNs. They are not bounds on the entire Arrow
     // column unless we know there are no NaNs.
-    if !field.data_type().is_floating() || metrics.nan_value_counts().get(&id) == Some(&0)
+    if !all_null
+        && (!field.data_type().is_floating()
+            || metrics.nan_value_counts().get(&id) == Some(&0))
     {
         let bound = |value: &Datum| {
             datum_to_scalar(value).and_then(|value| value.cast_to(field.data_type()).ok())
@@ -124,7 +138,7 @@ fn file_column_statistics(
             .map(Precision::Inexact),
     }
     .unwrap_or(Precision::Absent);
-    column
+    (column, all_null)
 }
 
 /// Tighten a snapshot estimate using the domain of the selected files.
