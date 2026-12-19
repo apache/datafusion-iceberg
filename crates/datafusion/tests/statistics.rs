@@ -24,6 +24,7 @@ mod tests {
     use std::sync::Arc;
 
     use datafusion::arrow::array::record_batch;
+    use datafusion::common::stats::Precision;
     use datafusion::datasource::source::{DataSource, DataSourceExec};
     use datafusion::error::Result;
     use datafusion::physical_plan::ExecutionPlan;
@@ -123,13 +124,9 @@ mod tests {
     -> Result<(), Box<dyn Error>> {
         let fixtures = FixtureCatalog::try_new().await?;
         let (table, files) = items_history(&fixtures).await?;
-        let config = SessionConfig::new()
-            .with_option_extension(IcebergDataFusionConfig::default())
-            .set_bool("iceberg.execution.eager_file_planning", true)
-            .set_bool("iceberg.execution.column_stats_enabled", true)
-            .with_target_partitions(1);
-        let mut builder = IcebergTestHarness::builder()
-            .configure_session(|state| Ok(state.with_config(config)))?;
+        let mut builder = IcebergTestHarness::builder().configure_session(|state| {
+            Ok(state.with_config(eager_column_stats_config()))
+        })?;
         for (name, snapshot) in [("original", 1), ("deleted", 2), ("incomplete", 3)] {
             let catalog = IcebergCatalogProvider::static_builder()
                 .add_snapshot(table.clone(), snapshot)
@@ -145,6 +142,7 @@ mod tests {
         let mut transcript = format!("{sql}\n{full}\n");
         for sql in [
             "SELECT value FROM original.default.items LIMIT 2",
+            "SELECT value FROM original.default.items WHERE value < 30",
             "SELECT value FROM original.default.items WHERE value >= 50",
             "SELECT id, value FROM deleted.default.items",
             "SELECT value FROM incomplete.default.items",
@@ -158,8 +156,10 @@ mod tests {
         Rows=Exact(6), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) Distinct=Inexact(4) ScanBytes=Exact(48))]
         SELECT value FROM original.default.items LIMIT 2
         Rows=Exact(2), Bytes=Inexact(16), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) Distinct=Inexact(2) ScanBytes=Inexact(16))]
+        SELECT value FROM original.default.items WHERE value < 30
+        Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(30)) Null=Inexact(1) Distinct=Inexact(3) ScanBytes=Inexact(24))]
         SELECT value FROM original.default.items WHERE value >= 50
-        Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Inexact(1) Distinct=Inexact(3) ScanBytes=Inexact(24))]
+        Rows=Inexact(3), Bytes=Inexact(24), [(Col[0]: Min=Inexact(Int64(59)) Max=Inexact(Int64(60)) Null=Inexact(1) Distinct=Inexact(2) ScanBytes=Inexact(24))]
         SELECT id, value FROM deleted.default.items
         Rows=Inexact(6), Bytes=Inexact(96), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(6)) Null=Exact(0) ScanBytes=Inexact(48)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(2) ScanBytes=Inexact(48))]
         SELECT value FROM incomplete.default.items
@@ -188,11 +188,53 @@ mod tests {
         let assigned: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(assigned);
         insta::assert_snapshot!(harness.source_statistics(&assigned)?, @"
         all partitions (3): Rows=Exact(6), Bytes=Exact(48), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Exact(2) ScanBytes=Exact(48))]
-        partition 0: Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Inexact(Int64(40)) Max=Inexact(Int64(60)) Null=Exact(1) ScanBytes=Exact(24))]
+        partition 0: Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Inexact(Int64(59)) Max=Inexact(Int64(60)) Null=Exact(1) ScanBytes=Exact(24))]
         partition 1: Rows=Exact(3), Bytes=Exact(24), [(Col[0]: Min=Inexact(Int64(10)) Max=Inexact(Int64(30)) Null=Exact(1) ScanBytes=Exact(24))]
         partition 2: Rows=Exact(0), Bytes=Exact(0), [(Col[0]:)]
         ");
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn sparse_identity_partitions_cap_snapshot_ndv() -> Result<()> {
+        let harness = IcebergTestHarness::builder()
+            .with_iceberg_table_factory(IcebergTableProviderFactory::new())
+            .with_table(create_taxi_table().await?)
+            .with_metadata(|metadata| {
+                let snapshot = metadata.current_snapshot().unwrap().snapshot_id();
+                let date = metadata
+                    .current_schema()
+                    .field_id_by_name("pickup_date")
+                    .unwrap();
+                metadata
+                    .clone()
+                    .into_builder(None)
+                    .set_statistics(theta_statistics(snapshot, date, 7))
+                    .build()
+                    .unwrap()
+                    .metadata
+            })
+            .configure_session(
+                |state| Ok(state.with_config(eager_column_stats_config())),
+            )?
+            .build()
+            .await?;
+        // The two selected dates span seven days and contain 50,000 rows.
+        let plan = harness.physical_plan("SELECT pickup_date FROM taxi WHERE pickup_date IN (DATE '2024-01-08', DATE '2024-01-14')").await?;
+        let stats = iceberg_source(&plan).unwrap().partition_statistics(None)?;
+        assert_eq!(
+            stats.column_statistics[0].distinct_count,
+            Precision::Inexact(2)
+        );
+        Ok(())
+    }
+
+    fn eager_column_stats_config() -> SessionConfig {
+        SessionConfig::new()
+            .with_option_extension(IcebergDataFusionConfig::default())
+            .set_bool("iceberg.execution.eager_file_planning", true)
+            .set_bool("iceberg.execution.column_stats_enabled", true)
+            .with_target_partitions(1)
     }
 
     async fn eager_taxi_harness(
@@ -295,7 +337,7 @@ mod tests {
         let files = fixture
             .append()
             .file(first)
-            .file(items(vec![4, 5, 6], vec![Some(40), None, Some(60)])?)
+            .file(items(vec![4, 5, 6], vec![Some(59), None, Some(60)])?)
             .commit()
             .await?;
         fixture.delete_positions(&[(&files[0], 1)]).await?;

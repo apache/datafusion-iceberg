@@ -27,7 +27,7 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
-use super::statistics::{column_statistics, returns_every_record};
+use super::statistics::{bounded_ndv, column_statistics, returns_every_record};
 
 /// Files discovered before execution, in groups that each become one output
 /// partition. Group order and empty groups are retained.
@@ -124,13 +124,12 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
             && let Some(task) = self.tasks().next()
         {
             for (field, column) in schema.fields().iter().zip(&mut columns) {
-                if let Some(ndv) = task
-                    .schema()
-                    .field_id_by_name(field.name())
-                    .and_then(|id| self.snapshot_ndvs.get(&id))
+                if let Some(id) = task.schema().field_id_by_name(field.name())
+                    && let Some(&ndv) = self.snapshot_ndvs.get(&id)
                 {
+                    let ndv = rows.map_or(ndv, |n| n.min(ndv));
                     column.distinct_count =
-                        Precision::Inexact(rows.map_or(*ndv, |n| n.min(*ndv)));
+                        Precision::Inexact(bounded_ndv(ndv, column, id, self.tasks()));
                 }
             }
         }
