@@ -19,7 +19,9 @@ use std::any::Any;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
-use super::file_scan_task_provider::{FileScanTaskProvider, FileScanTaskProviderContext};
+use super::file_scan_task_provider::{
+    EagerFileScanTaskProvider, FileScanTaskProvider, FileScanTaskProviderContext,
+};
 use crate::config::arrow_reader_options;
 use crate::{from_datafusion_error, to_datafusion_error};
 
@@ -32,7 +34,7 @@ use datafusion::datasource::source::{DataSource, OpenArgs};
 use datafusion::error::Result;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::projection::ProjectionExprs;
-use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
+use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, PhysicalExpr};
 use datafusion::physical_plan::limit::LimitStream;
 use datafusion::physical_plan::metrics::{
     BaselineMetrics, Count, ExecutionPlanMetricsSet, MetricBuilder, MetricCategory,
@@ -325,6 +327,30 @@ impl DataSource for IcebergDataSource {
             write!(f, ", fetch={fetch}")?;
         }
         Ok(())
+    }
+
+    fn repartitioned(
+        &self,
+        target_partitions: usize,
+        repartition_file_min_size: usize,
+        output_ordering: Option<LexOrdering>,
+    ) -> Result<Option<Arc<dyn DataSource>>> {
+        if output_ordering.is_some() {
+            return Ok(None);
+        }
+        let Some(eager) = (self.file_scan_task_provider() as &dyn Any)
+            .downcast_ref::<EagerFileScanTaskProvider>()
+        else {
+            return Ok(None);
+        };
+        let Some(provider) =
+            eager.repartitioned(target_partitions, repartition_file_min_size)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Arc::new(
+            self.with_file_scan_task_provider(Arc::new(provider))?,
+        )))
     }
 
     fn output_partitioning(&self) -> Partitioning {

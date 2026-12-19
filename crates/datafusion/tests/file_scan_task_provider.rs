@@ -18,14 +18,16 @@
 use std::any::Any;
 use std::sync::Arc;
 
+use datafusion::arrow::array::AsArray;
 use datafusion::arrow::array::{ArrayRef, Int64Array, RecordBatch};
+use datafusion::arrow::datatypes::Int64Type;
 use datafusion::common::Result;
 use datafusion::common::test_util::batches_to_sort_string;
 use datafusion::datasource::source::{DataSource, DataSourceExec};
 use datafusion::execution::TaskContext;
 use datafusion::physical_plan::execution_plan::reset_plan_states;
 use datafusion::physical_plan::{
-    ExecutionPlan, ExecutionPlanProperties, collect, displayable,
+    ExecutionPlan, ExecutionPlanProperties, collect, collect_partitioned, displayable,
 };
 use futures::TryStreamExt;
 use iceberg::TableIdent;
@@ -36,6 +38,7 @@ use iceberg_datafusion_test_tools::{
     FixtureCatalog, FixtureTable, IcebergTestHarness, ReadCountingStorageFactory,
     create_taxi_table,
 };
+use parquet::file::properties::WriterProperties;
 
 #[tokio::test]
 async fn lazy_scan_filters_and_projects_taxi_rows() -> Result<()> {
@@ -121,6 +124,89 @@ async fn eager_scan_plans_only_the_matching_taxi_files() -> Result<()> {
     | 2024-01-11  | 25000 |
     +-------------+-------+
     ");
+    Ok(())
+}
+
+#[tokio::test]
+async fn eager_scan_reads_one_row_group_per_partition_with_position_deletes() -> Result<()>
+{
+    let mut table = empty_items().await?;
+    let files = table
+        .append()
+        .writer_properties(
+            WriterProperties::builder()
+                .set_max_row_group_row_count(Some(4))
+                .build(),
+        )
+        .file(id_batch((0..16).collect())?)
+        .commit()
+        .await?;
+    let deletes = table
+        .delete_positions(&[(&files[0], 5), (&files[0], 14)])
+        .await?;
+    let storage = ReadCountingStorageFactory::default();
+    let harness = IcebergTestHarness::builder()
+        .with_iceberg_table_factory(
+            IcebergTableProviderFactory::new_with_storage_factory(Arc::new(
+                storage.clone(),
+            )),
+        )
+        .with_table(table)
+        .with_session_extension(|mut state| {
+            state
+                .config()
+                .get_or_insert_default()
+                .options_mut()
+                .extensions
+                .insert(IcebergDataFusionConfig::default());
+            state
+        })
+        .with_config_option("iceberg.execution.eager_file_planning", true)
+        .with_config_option("datafusion.execution.target_partitions", 4)
+        .with_config_option("datafusion.execution.batch_size", 2)
+        .with_config_option("datafusion.optimizer.repartition_file_min_size", 0)
+        .build()
+        .await?;
+    let sql = "SELECT id FROM items WHERE id >= 2";
+    let plan = harness.physical_plan(sql).await?;
+    insta::assert_snapshot!(displayable(plan.as_ref()).indent(true).to_string(), @"
+    FilterExec: id@0 >= 2
+      CooperativeExec
+        DataSourceExec: format=iceberg, projection=[id], provider=eager, planned_files=1, planned_splits=4, predicates=[id >= 2]
+    ");
+    let partitions = collect_partitioned(plan, harness.state().task_ctx()).await?;
+    let ids = |batches: &[RecordBatch]| -> Vec<i64> {
+        batches
+            .iter()
+            .flat_map(|batch| {
+                batch
+                    .column(0)
+                    .as_primitive::<Int64Type>()
+                    .values()
+                    .iter()
+                    .copied()
+            })
+            .collect()
+    };
+    let mut rows: Vec<_> = partitions.iter().map(|batches| ids(batches)).collect();
+    rows.sort();
+    assert_eq!(
+        rows,
+        [
+            vec![2, 3],
+            vec![4, 6, 7],
+            vec![8, 9, 10, 11],
+            vec![12, 13, 15]
+        ]
+    );
+    assert_eq!(storage.file_opens(deletes.file_path()), 1);
+
+    harness
+        .query("SET datafusion.execution.target_partitions = 1")
+        .await?;
+    let (plan, batches) = harness.query_batches(sql).await?;
+    assert!(!plan.contains("planned_splits"));
+    assert_eq!(ids(&batches), rows.concat());
     Ok(())
 }
 
