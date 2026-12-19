@@ -73,12 +73,10 @@ impl FromStr for WriteDistributionMode {
     fn from_str(value: &str) -> Result<Self> {
         match value.to_ascii_lowercase().as_str() {
             "none" => Ok(Self::None),
-            "hash" => Ok(Self::Hash),
-            "range" => {
-                not_impl_err!("Iceberg write.distribution-mode=range is not supported")
-            }
+            // Range uses partition grouping until the writer supports the table's sort order.
+            "hash" | "range" => Ok(Self::Hash),
             _ => plan_err!(
-                "Invalid Iceberg write.distribution-mode '{value}', expected 'none' or 'hash'"
+                "Invalid Iceberg write.distribution-mode '{value}', expected 'none', 'hash', or 'range'"
             ),
         }
     }
@@ -103,7 +101,7 @@ impl IcebergWriteExec {
     ///
     /// Input columns are matched by name. Partitioned tables also need the
     /// `_partition` column added by [`project_with_partition`](super::project_with_partition).
-    /// On these tables, `write.distribution-mode=hash` requires all rows for
+    /// On these tables, `hash` and `range` distribution require all rows for
     /// each Iceberg partition to reach one write task. Disabling fanout requires
     /// each task's input to be sorted by partition key.
     ///
@@ -115,8 +113,8 @@ impl IcebergWriteExec {
     ///
     /// Planning fails if a partitioned input lacks `_partition` or a write
     /// property has an invalid value. `write.datafusion.fanout.enabled` accepts
-    /// `true` and `false`. `write.distribution-mode` accepts `none` and `hash`
-    /// (case-insensitive).
+    /// `true` and `false`. `write.distribution-mode` accepts `none`, `hash`,
+    /// and `range` (case-insensitive).
     pub fn try_new(table: Table, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
         let (required_distribution, required_ordering) =
             Self::partition_requirements(&table, &input)?;

@@ -105,10 +105,11 @@ for each Iceberg partition to one write task per insert. This can reduce small
 files when input tasks share a partition key. A hot key can limit write
 parallelism because all its rows go to the same task.
 
-The default is `none`, which accepts the input distribution. On unpartitioned
-tables, `hash` also accepts the input distribution. Mode names are
-case-insensitive. Inserts fail during planning for `range` (currently
-unsupported) and for unknown modes.
+The default, `none`, accepts the input distribution. The writer currently
+treats `range` as `hash`. Support for the table's sort order is tracked in
+[#162](https://github.com/apache/datafusion-iceberg/issues/162). On unpartitioned
+tables, both modes accept the input distribution. Mode names are case-insensitive.
+Unknown modes fail during planning.
 
 ## Run scans in other processes
 

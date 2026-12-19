@@ -833,12 +833,12 @@ async fn rejects_unknown_distribution_mode() -> Result<(), Box<dyn Error>> {
         .physical_plan("INSERT INTO iceberg.default.t VALUES (1, 1)")
         .await
         .unwrap_err();
-    insta::assert_snapshot!(error, @"Error during planning: Invalid Iceberg write.distribution-mode 'hsah', expected 'none' or 'hash'");
+    insta::assert_snapshot!(error, @"Error during planning: Invalid Iceberg write.distribution-mode 'hsah', expected 'none', 'hash', or 'range'");
     Ok(())
 }
 
 #[tokio::test]
-async fn rejects_range_distribution_mode() -> Result<(), Box<dyn Error>> {
+async fn plans_range_distribution_like_hash() -> Result<(), Box<dyn Error>> {
     let fixtures = FixtureCatalog::try_new().await?;
     let harness = insert_harness(
         &fixtures,
@@ -846,11 +846,19 @@ async fn rejects_range_distribution_mode() -> Result<(), Box<dyn Error>> {
         &[("write.distribution-mode", "range")],
     )
     .await?;
-    let error = harness
-        .physical_plan("INSERT INTO iceberg.default.t VALUES (1, 1)")
-        .await
-        .unwrap_err();
-    insta::assert_snapshot!(error, @"This feature is not implemented: Iceberg write.distribution-mode=range is not supported");
+    let (plan, _) = harness
+        .query("INSERT INTO iceberg.default.t VALUES (1, 1), (2, 2) UNION ALL VALUES (3, 1), (4, 2)")
+        .await?;
+    insta::assert_snapshot!(plan, @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
+      CoalescePartitionsExec
+        IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+          RepartitionExec: partitioning=Hash([cat@1], 16), input_partitions=2
+            ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+              UnionExec
+                DataSourceExec: partitions=1, partition_sizes=[1]
+                DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
     Ok(())
 }
 
