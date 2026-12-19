@@ -109,7 +109,7 @@ input
 ```
 
 - **`TaskWriter`** uses `UnpartitionedWriter` for unpartitioned tables. Partitioned tables default to `FanoutWriter`, which accepts unsorted rows and keeps multiple files open. Disabling fanout selects `ClusteredWriter`, which writes one partition at a time.
-- **Partition keys** for distribution and sorting are the top-level identity source columns, plus `_partition` if any field is nested or has a non-identity transform.
+- **Partition keys.** Use the same expressions for `KeyPartitioned` and the clustered writer's local ordering. Currently these are the top-level identity source columns, plus `_partition` if any field is nested or has a non-identity transform.
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
 - **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.
