@@ -34,6 +34,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
 use iceberg::{Catalog, TableIdent};
 
+use crate::IcebergDataFusionConfig;
 use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
 use crate::to_datafusion_error;
 use crate::write::commit::IcebergCommitSink;
@@ -176,10 +177,8 @@ impl TableProvider for IcebergTableProvider {
             tasks,
         )
         .with_fetch(limit);
-        if crate::IcebergDataFusionConfig::from_config_or_default(state.config())
-            .execution
-            .column_stats_enabled
-        {
+        let config = IcebergDataFusionConfig::from_config_or_default(state.config());
+        if config.execution.column_stats_enabled {
             let metadata = table.metadata();
             let snapshot = match snapshot_id {
                 Some(id) => metadata.snapshot_by_id(id),

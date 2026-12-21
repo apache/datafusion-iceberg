@@ -145,18 +145,13 @@ mod tests {
         assert_eq!(original.partition_statistics(Some(0))?, full);
         #[cfg(feature = "proto")]
         {
-            use datafusion_proto::bytes::{
-                physical_plan_from_bytes_with_extension_codec,
-                physical_plan_to_bytes_with_extension_codec,
-            };
-            use iceberg_datafusion::codec::IcebergPhysicalCodec;
-            let codec = IcebergPhysicalCodec::new(iceberg::Runtime::current());
-            let bytes =
-                physical_plan_to_bytes_with_extension_codec(plan.clone(), &codec)?;
-            let decoded = physical_plan_from_bytes_with_extension_codec(
-                &bytes,
-                &harness.state().task_ctx(),
+            let codec = iceberg_datafusion::codec::IcebergPhysicalCodec::new(
+                iceberg::Runtime::current(),
+            );
+            let decoded = crate::physical_codec::round_trip(
+                &plan,
                 &codec,
+                &harness.state().task_ctx(),
             )?;
             assert_eq!(
                 iceberg_source(&decoded)
@@ -165,6 +160,7 @@ mod tests {
                 full
             );
         }
+
         let mut transcript = format!("{sql}\n{full}\n");
         for sql in [
             "SELECT value FROM original.default.items LIMIT 2",
@@ -235,7 +231,9 @@ mod tests {
             .build()
             .await?;
         // The two selected dates span seven days and contain 50,000 rows.
-        let plan = harness.physical_plan("SELECT pickup_date FROM taxi WHERE pickup_date IN (DATE '2024-01-08', DATE '2024-01-14')").await?;
+        let sql = "SELECT pickup_date FROM taxi
+                   WHERE pickup_date IN (DATE '2024-01-08', DATE '2024-01-14')";
+        let plan = harness.physical_plan(sql).await?;
         let stats = iceberg_source(&plan).unwrap().partition_statistics(None)?;
         assert_eq!(
             stats.column_statistics[0].distinct_count,
@@ -403,8 +401,7 @@ mod tests {
             )
             .create()
             .await?;
-        // Snapshot 1 includes a file with only null values. Snapshot 2 deletes a null from the first file.
-        // Snapshot 3 adds a file whose writer omitted column metrics.
+        // The third file has no non-null values in the projected column.
         let files = fixture
             .append()
             .file(first)
@@ -412,6 +409,7 @@ mod tests {
             .file(items(vec![9, 10], vec![None, None])?)
             .commit()
             .await?;
+        // Snapshot 2 deletes a null row. Snapshot 3 adds a file without column metrics.
         fixture.delete_positions(&[(&files[0], 1)]).await?;
         fixture
             .append()

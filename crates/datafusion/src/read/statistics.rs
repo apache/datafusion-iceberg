@@ -36,123 +36,126 @@ pub(super) fn returns_every_record(task: &FileScanTask) -> bool {
     covers_whole_file(task) && task.predicate().is_none() && task.deletes().is_empty()
 }
 
-/// Merge only the supplied files. Missing metrics stay unknown rather than
-/// silently treating a file without metrics as contributing zero.
+/// Combines column metrics for the files in one scan or output partition.
 pub(super) fn column_statistics<'a>(
-    tasks: impl Iterator<Item = &'a FileScanTask>,
+    mut tasks: impl Iterator<Item = &'a FileScanTask>,
     schema: &Schema,
 ) -> Vec<ColumnStatistics> {
-    // A byte range cannot be assigned the metrics for the entire file.
-    let mut tasks = tasks.map(|task| {
-        let metrics = task.column_stats().filter(|_| covers_whole_file(task));
-        (task, metrics)
-    });
-    let Some((first, Some(metrics))) = tasks.next() else {
+    let Some(first) = tasks.next() else {
+        return Statistics::unknown_column(schema);
+    };
+    let Some(metrics) = whole_file_metrics(first) else {
         return Statistics::unknown_column(schema);
     };
     let mut columns: Vec<_> = schema
         .fields()
         .iter()
-        .map(|field| file_column_statistics(first, metrics, field))
+        .map(|field| FileColumnStatistics::from_task(first, metrics, field))
         .collect();
-    for (task, metrics) in tasks {
-        let Some(metrics) = metrics else {
+    for task in tasks {
+        let Some(metrics) = whole_file_metrics(task) else {
             return Statistics::unknown_column(schema);
         };
-        for ((column, all_null_so_far), field) in columns.iter_mut().zip(schema.fields())
-        {
-            let (next, all_null) = file_column_statistics(task, metrics, field);
-            column.null_count = column.null_count.add(&next.null_count);
-            // Only files that can contain non-null values contribute bounds.
-            if !all_null {
-                if *all_null_so_far {
-                    column.min_value = next.min_value;
-                    column.max_value = next.max_value;
-                    *all_null_so_far = false;
-                } else {
-                    column.min_value = column.min_value.min(&next.min_value);
-                    column.max_value = column.max_value.max(&next.max_value);
-                }
-            }
-            column.byte_size = column.byte_size.add(&next.byte_size);
+        for (column, field) in columns.iter_mut().zip(schema.fields()) {
+            column.merge(FileColumnStatistics::from_task(task, metrics, field));
         }
     }
-    columns.into_iter().map(|(column, _)| column).collect()
+    columns.into_iter().map(|column| column.stats).collect()
 }
 
-fn file_column_statistics(
-    task: &FileScanTask,
-    metrics: &FileScanTaskColumnStats,
-    field: &Field,
-) -> (ColumnStatistics, bool) {
-    let mut column = ColumnStatistics::new_unknown();
-    let Some(id) = task.schema().field_id_by_name(field.name()) else {
-        return (column, false);
-    };
-    // Filtering can reduce a positive file count, but zero stays exact.
-    let count_precision = |value| {
-        if value == 0 || returns_every_record(task) {
-            Precision::Exact(value)
-        } else {
-            Precision::Inexact(value)
-        }
-    };
-    let nulls = metrics.null_value_counts().get(&id).copied();
-    // Compare file-level counts before accounting for row predicates or deletes.
-    let all_null = !field.data_type().is_nested()
-        && nulls.is_some_and(|count| Some(count) == task.record_count());
-    column.null_count = nulls
-        .and_then(|value| usize::try_from(value).ok())
-        .map(count_precision)
-        .unwrap_or(Precision::Absent);
-    // Iceberg bounds exclude NaNs. They are not bounds on the entire Arrow
-    // column unless we know there are no NaNs.
-    if !all_null
-        && (!field.data_type().is_floating()
-            || metrics.nan_value_counts().get(&id) == Some(&0))
-    {
-        let bound = |value: &Datum| {
-            datum_to_scalar(value).and_then(|value| value.cast_to(field.data_type()).ok())
+fn whole_file_metrics(task: &FileScanTask) -> Option<&FileScanTaskColumnStats> {
+    task.column_stats().filter(|_| covers_whole_file(task))
+}
+
+struct FileColumnStatistics {
+    stats: ColumnStatistics,
+    all_null: bool,
+}
+
+impl FileColumnStatistics {
+    fn from_task(
+        task: &FileScanTask,
+        metrics: &FileScanTaskColumnStats,
+        field: &Field,
+    ) -> Self {
+        let mut stats = ColumnStatistics::new_unknown();
+        let Some(id) = task.schema().field_id_by_name(field.name()) else {
+            return Self {
+                stats,
+                all_null: false,
+            };
         };
-        column.min_value = metrics
-            .lower_bounds()
-            .get(&id)
-            .and_then(bound)
-            .map(Precision::Inexact)
+        // Filtering can reduce a positive file count, but zero stays exact.
+        let count_precision = |value| {
+            if value == 0 || returns_every_record(task) {
+                Precision::Exact(value)
+            } else {
+                Precision::Inexact(value)
+            }
+        };
+        let nulls = metrics.null_value_counts().get(&id).copied();
+        let all_null = !field.data_type().is_nested()
+            && nulls.is_some_and(|count| Some(count) == task.record_count());
+        stats.null_count = nulls
+            .and_then(|value| usize::try_from(value).ok())
+            .map(count_precision)
             .unwrap_or(Precision::Absent);
-        column.max_value = metrics
-            .upper_bounds()
-            .get(&id)
-            .and_then(bound)
-            .map(Precision::Inexact)
-            .unwrap_or(Precision::Absent);
+        // Iceberg excludes NaNs from its bounds. Arrow includes them when ordering floats.
+        if !all_null
+            && (!field.data_type().is_floating()
+                || metrics.nan_value_counts().get(&id) == Some(&0))
+        {
+            let bound = |datum: Option<&Datum>| {
+                datum
+                    .and_then(datum_to_scalar)
+                    .and_then(|value| value.cast_to(field.data_type()).ok())
+                    .map(Precision::Inexact)
+                    .unwrap_or(Precision::Absent)
+            };
+            stats.min_value = bound(metrics.lower_bounds().get(&id));
+            stats.max_value = bound(metrics.upper_bounds().get(&id));
+        }
+        // Use the Arrow row width when available. Compressed file bytes are an estimate.
+        stats.byte_size = match field.data_type().primitive_width() {
+            Some(width) => task
+                .record_count()
+                .and_then(|rows| usize::try_from(rows).ok())
+                .and_then(|rows| rows.checked_mul(width))
+                .map(count_precision),
+            None => metrics
+                .column_sizes()
+                .get(&id)
+                .and_then(|bytes| usize::try_from(*bytes).ok())
+                .map(Precision::Inexact),
+        }
+        .unwrap_or(Precision::Absent);
+        Self { stats, all_null }
     }
-    // Fixed-width estimates follow DataFusion's Arrow-width convention. For
-    // other columns, file sizes are only an inexact size estimate.
-    column.byte_size = match field.data_type().primitive_width() {
-        Some(width) => task
-            .record_count()
-            .and_then(|rows| usize::try_from(rows).ok())
-            .and_then(|rows| rows.checked_mul(width))
-            .map(count_precision),
-        None => metrics
-            .column_sizes()
-            .get(&id)
-            .and_then(|bytes| usize::try_from(*bytes).ok())
-            .map(Precision::Inexact),
+
+    fn merge(&mut self, next: Self) {
+        self.stats.null_count = self.stats.null_count.add(&next.stats.null_count);
+        self.stats.byte_size = self.stats.byte_size.add(&next.stats.byte_size);
+        // An all-null file adds rows but contributes neither bound.
+        if next.all_null {
+            return;
+        }
+        if self.all_null {
+            self.stats.min_value = next.stats.min_value;
+            self.stats.max_value = next.stats.max_value;
+            self.all_null = false;
+        } else {
+            self.stats.min_value = self.stats.min_value.min(&next.stats.min_value);
+            self.stats.max_value = self.stats.max_value.max(&next.stats.max_value);
+        }
     }
-    .unwrap_or(Precision::Absent);
-    (column, all_null)
 }
 
-/// Tighten a snapshot estimate using the domain of the selected files.
-fn partition_ndv<'a>(
+fn cap_ndv_by_identity_partitions<'a>(
     ndv: usize,
     field_id: i32,
     tasks: impl Iterator<Item = &'a FileScanTask>,
 ) -> usize {
-    // Resolve the identity field in each file's own spec. An older spec may
-    // omit it or use a different transform, invalidating the partition cap.
+    // Every selected file must use the identity transform for this field.
     let mut values = HashSet::new();
     for task in tasks {
         let Some(value) = task.partition_spec().and_then(|spec| {
@@ -170,11 +173,10 @@ fn partition_ndv<'a>(
             }
         }
     }
-    ndv.min(values.len())
+    values.len()
 }
 
-/// Read the estimate from metadata, without opening a Puffin file or merging
-/// sketches. It is valid for the selected snapshot, not each output partition.
+/// Reads whole-snapshot NDVs from Theta sketch metadata without opening Puffin files.
 pub(super) fn snapshot_ndvs(
     metadata: &TableMetadata,
     snapshot: Option<&SnapshotRef>,
@@ -196,23 +198,26 @@ pub(super) fn snapshot_ndvs(
         {
             continue;
         }
-        let [field] = blob.fields.as_slice() else {
+        let [field_id] = blob.fields.as_slice() else {
             continue;
         };
-        if let Some(ndv) = blob
+        let Some(name) = schema.name_by_field_id(*field_id) else {
+            continue;
+        };
+        if projected.column_with_name(name).is_none() {
+            continue;
+        }
+        let Some(mut ndv) = blob
             .properties
             .get("ndv")
             .and_then(|value| value.parse().ok())
-        {
-            let Some(name) = schema.name_by_field_id(*field) else {
-                continue;
-            };
-            if projected.column_with_name(name).is_some() {
-                let ndv = eager
-                    .map_or(ndv, |provider| partition_ndv(ndv, *field, provider.tasks()));
-                ndvs.insert(name.to_owned(), ndv as u64);
-            }
+        else {
+            continue;
+        };
+        if let Some(provider) = eager {
+            ndv = cap_ndv_by_identity_partitions(ndv, *field_id, provider.tasks());
         }
+        ndvs.insert(name.to_owned(), ndv as u64);
     }
     Ok(ndvs)
 }
@@ -234,15 +239,21 @@ pub(super) fn apply_snapshot_ndvs(
         if let Some(rows) = stats.num_rows.get_value() {
             ndv = ndv.min(*rows);
         }
-        if let (Some(min), Some(max)) =
-            (column.min_value.get_value(), column.max_value.get_value())
-            && (min.data_type().is_integer() || min.data_type() == DataType::Date32)
-            && let Some(width) = min.distance(max).and_then(|n| n.checked_add(1))
-        {
-            ndv = ndv.min(width);
+        if let Some(values) = discrete_range_size(column) {
+            ndv = ndv.min(values);
         }
-
         column.distinct_count = Precision::Inexact(ndv);
+    }
+}
+
+/// Number of integers or dates in the inclusive column bounds.
+fn discrete_range_size(column: &ColumnStatistics) -> Option<usize> {
+    let min = column.min_value.get_value()?;
+    let max = column.max_value.get_value()?;
+    if min.data_type().is_integer() || min.data_type() == DataType::Date32 {
+        min.distance(max)?.checked_add(1)
+    } else {
+        None
     }
 }
 
