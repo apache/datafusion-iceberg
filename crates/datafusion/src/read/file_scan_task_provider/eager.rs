@@ -112,11 +112,20 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
     }
 
     fn fmt_as(&self, f: &mut Formatter) -> std::fmt::Result {
-        write!(
-            f,
-            ", provider=eager, planned_files={}",
-            self.tasks().count()
-        )?;
+        let task_count = self.tasks().count();
+        if self.tasks().any(|t| {
+            t.start() != 0 || (t.length() != 0 && t.length() != t.file_size_in_bytes())
+        }) {
+            let files: BTreeSet<_> =
+                self.tasks().map(FileScanTask::data_file_path).collect();
+            write!(
+                f,
+                ", provider=eager, planned_files={}, planned_splits={task_count}",
+                files.len()
+            )?;
+        } else {
+            write!(f, ", provider=eager, planned_files={task_count}")?;
+        }
         // Assigned tasks may have different predicates. Report the distinct task
         // predicates rather than assuming a single filter applies to every file.
         let predicates = self
