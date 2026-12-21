@@ -29,6 +29,7 @@ use datafusion::common::{
 };
 use datafusion::error::DataFusionError;
 use datafusion::error::Result;
+use datafusion::execution::memory_pool::MemoryConsumer;
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::physical_expr::expressions::col;
 use datafusion::physical_expr::{
@@ -55,6 +56,7 @@ use iceberg::writer::file_writer::location_generator::{
 use iceberg::writer::file_writer::rolling_writer::RollingFileWriterBuilder;
 use uuid::Uuid;
 
+use super::memory::{TrackedParquetWriterBuilder, WriterMemory};
 use super::task_writer::TaskWriter;
 use crate::to_datafusion_error;
 
@@ -332,8 +334,9 @@ impl ExecutionPlan for IcebergWriteExec {
         // todo filename prefix/suffix should be configurable
         let file_name_generator =
             DefaultFileNameGenerator::new(Uuid::now_v7().to_string(), None, file_format);
+        let memory = WriterMemory::default();
         let rolling_writer_builder = RollingFileWriterBuilder::new(
-            parquet_file_writer_builder,
+            TrackedParquetWriterBuilder::new(parquet_file_writer_builder, memory.clone()),
             target_file_size,
             file_io,
             location_generator,
@@ -361,6 +364,8 @@ impl ExecutionPlan for IcebergWriteExec {
             partition,
             Arc::clone(&context),
         )?;
+        let reservation = MemoryConsumer::new(format!("IcebergWriteExec[{partition}]"))
+            .register(context.memory_pool());
 
         // Create write stream
         let stream = futures::stream::once(async move {
@@ -370,6 +375,7 @@ impl ExecutionPlan for IcebergWriteExec {
             while let Some(batch) = input_stream.next().await {
                 let batch = batch?;
                 task_writer.write(batch).await?;
+                reservation.try_resize(memory.bytes())?;
             }
 
             let data_files = task_writer.close().await?;

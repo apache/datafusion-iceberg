@@ -109,6 +109,7 @@ input
 
 - **`TaskWriter`** picks one of three writers: `UnpartitionedWriter`; `FanoutWriter` (accepts unsorted input, keeps many files open); or `ClusteredWriter` (requires sorted input, which is why `IcebergWriteExec` requires a sort without fanout).
 - **Input requirements** belong on `IcebergWriteExec` (e.g. `required_input_ordering`), not as nodes added in `insert_into`: the physical optimizer removes a `SortExec` or `RepartitionExec` that no parent requires.
+- **Memory:** each `IcebergWriteExec` partition reserves what its open Parquet writers hold from the session's memory pool, through the `TrackedParquetWriterBuilder` wrapper in `write/memory.rs`. A fanout write into many partitions fails with `ResourcesExhausted` rather than exceeding the pool.
 - **Writer limits:** only Parquet is supported. The writer honors `write.parquet.*` table properties and table encryption. It matches columns by name, because DataFusion batches carry no field IDs.
 - **`PartitionExpr`** is public and retains its partition spec and table schema so that distributed engines can serialize them and rebuild the expression on workers with `try_new`. Its equality and hash are by value; don't go back to pointer equality.
 
