@@ -48,6 +48,9 @@ pub enum EngineConfig {
         /// Registers the test tools' Taxi table as `taxi`.
         #[serde(default)]
         taxi: bool,
+        /// Registers tables whose schemas changed after their last write.
+        #[serde(default)]
+        schema_evolution: bool,
     },
 }
 
@@ -58,9 +61,13 @@ pub trait EngineRunner: Send {
 
 pub async fn load_engine_runner(config: EngineConfig) -> Result<Box<dyn EngineRunner>> {
     match config {
-        EngineConfig::Datafusion { catalog, taxi } => {
-            Ok(Box::new(DataFusionEngine::new(catalog, taxi).await?))
-        }
+        EngineConfig::Datafusion {
+            catalog,
+            taxi,
+            schema_evolution,
+        } => Ok(Box::new(
+            DataFusionEngine::new(catalog, taxi, schema_evolution).await?,
+        )),
     }
 }
 
@@ -98,7 +105,23 @@ mod tests {
             config,
             EngineConfig::Datafusion {
                 catalog: None,
-                taxi: false
+                taxi: false,
+                schema_evolution: false,
+            }
+        ));
+
+        let input = r#"
+            type = "datafusion"
+            taxi = true
+            schema_evolution = true
+        "#;
+        let config: EngineConfig = toml::from_str(input).unwrap();
+        assert!(matches!(
+            config,
+            EngineConfig::Datafusion {
+                catalog: None,
+                taxi: true,
+                schema_evolution: true,
             }
         ));
     }
@@ -152,6 +175,7 @@ mod tests {
         let config = EngineConfig::Datafusion {
             catalog: None,
             taxi: false,
+            schema_evolution: false,
         };
 
         let result = load_engine_runner(config).await;
