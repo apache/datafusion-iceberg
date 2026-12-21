@@ -168,16 +168,26 @@ impl TableProvider for IcebergTableProvider {
         .with_filters(filters)
         .build()
         .await?;
-        let source = IcebergDataSource::builder(
+        let mut source = IcebergDataSource::builder(
             state.config(),
             schema,
             table.file_io().clone(),
             table.reader_builder(),
             tasks,
         )
-        .with_fetch(limit)
-        .build()?;
-        Ok(DataSourceExec::from_data_source(source))
+        .with_fetch(limit);
+        if crate::IcebergDataFusionConfig::from_config_or_default(state.config())
+            .execution
+            .column_stats_enabled
+        {
+            let metadata = table.metadata();
+            let snapshot = match snapshot_id {
+                Some(id) => metadata.snapshot_by_id(id),
+                None => metadata.current_snapshot(),
+            };
+            source = source.with_snapshot_statistics(metadata, snapshot)?;
+        }
+        Ok(DataSourceExec::from_data_source(source.build()?))
     }
 
     fn supports_filters_pushdown(

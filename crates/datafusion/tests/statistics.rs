@@ -29,13 +29,17 @@ mod tests {
     use datafusion::error::Result;
     use datafusion::physical_plan::ExecutionPlan;
     use datafusion::prelude::SessionConfig;
+    use futures::TryStreamExt;
     use iceberg::TableIdent;
     use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
     use iceberg::puffin::APACHE_DATASKETCHES_THETA_V1;
-    use iceberg::spec::{BlobMetadata, DataFile, StatisticsFile};
+    use iceberg::spec::{BlobMetadata, DataFile, StatisticsFile, TableMetadata};
     use iceberg::table::Table;
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
-    use iceberg_datafusion::read::{EagerFileScanTaskProvider, IcebergDataSource};
+    use iceberg_datafusion::read::{
+        EagerFileScanTaskProvider, FileScanTaskProvider, FileScanTaskProviderContext,
+        IcebergDataSource, LazyFileScanTaskProvider,
+    };
     use iceberg_datafusion::{
         IcebergCatalogProvider, IcebergDataFusionConfig, IcebergTableProviderFactory,
     };
@@ -139,6 +143,28 @@ mod tests {
         let original = iceberg_source(&plan).unwrap();
         let full = original.partition_statistics(None)?;
         assert_eq!(original.partition_statistics(Some(0))?, full);
+        #[cfg(feature = "proto")]
+        {
+            use datafusion_proto::bytes::{
+                physical_plan_from_bytes_with_extension_codec,
+                physical_plan_to_bytes_with_extension_codec,
+            };
+            use iceberg_datafusion::codec::IcebergPhysicalCodec;
+            let codec = IcebergPhysicalCodec::new(iceberg::Runtime::current());
+            let bytes =
+                physical_plan_to_bytes_with_extension_codec(plan.clone(), &codec)?;
+            let decoded = physical_plan_from_bytes_with_extension_codec(
+                &bytes,
+                &harness.state().task_ctx(),
+                &codec,
+            )?;
+            assert_eq!(
+                iceberg_source(&decoded)
+                    .unwrap()
+                    .partition_statistics(None)?,
+                full
+            );
+        }
         let mut transcript = format!("{sql}\n{full}\n");
         for sql in [
             "SELECT value FROM original.default.items LIMIT 2",
@@ -202,20 +228,7 @@ mod tests {
         let harness = IcebergTestHarness::builder()
             .with_iceberg_table_factory(IcebergTableProviderFactory::new())
             .with_table(create_taxi_table().await?)
-            .with_metadata(|metadata| {
-                let snapshot = metadata.current_snapshot().unwrap().snapshot_id();
-                let date = metadata
-                    .current_schema()
-                    .field_id_by_name("pickup_date")
-                    .unwrap();
-                metadata
-                    .clone()
-                    .into_builder(None)
-                    .set_statistics(theta_statistics(snapshot, date, 7))
-                    .build()
-                    .unwrap()
-                    .metadata
-            })
+            .with_metadata(taxi_date_ndv)
             .configure_session(
                 |state| Ok(state.with_config(eager_column_stats_config())),
             )?
@@ -229,6 +242,62 @@ mod tests {
             Precision::Inexact(2)
         );
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn lazy_scan_reports_snapshot_ndv_without_collecting_file_metrics() -> Result<()>
+    {
+        let config = SessionConfig::new()
+            .with_option_extension(IcebergDataFusionConfig::default())
+            .set_bool("iceberg.execution.column_stats_enabled", true)
+            .with_target_partitions(2);
+        let harness = IcebergTestHarness::builder()
+            .with_iceberg_table_factory(IcebergTableProviderFactory::new())
+            .with_table(create_taxi_table().await?)
+            .with_metadata(taxi_date_ndv)
+            .configure_session(|state| Ok(state.with_config(config)))?
+            .build()
+            .await?;
+        let plan = harness
+            .physical_plan("SELECT pickup_date FROM taxi")
+            .await?;
+        let source = iceberg_source(&plan).unwrap();
+        assert_eq!(
+            source.partition_statistics(None)?.column_statistics[0].distinct_count,
+            Precision::Inexact(7)
+        );
+        assert_eq!(
+            source.partition_statistics(Some(0))?.column_statistics[0].distinct_count,
+            Precision::Absent
+        );
+        let lazy = (source.file_scan_task_provider() as &dyn Any)
+            .downcast_ref::<LazyFileScanTaskProvider>()
+            .unwrap();
+        let ctx = harness.state().task_ctx();
+        let mut tasks = Arc::new(lazy.clone()).open(
+            0,
+            FileScanTaskProviderContext {
+                task_context: &ctx,
+                sibling_state: lazy.create_sibling_state(),
+            },
+        )?;
+        assert!(tasks.try_next().await?.unwrap().column_stats().is_none());
+        Ok(())
+    }
+
+    fn taxi_date_ndv(metadata: &TableMetadata) -> TableMetadata {
+        let snapshot = metadata.current_snapshot().unwrap().snapshot_id();
+        let date = metadata
+            .current_schema()
+            .field_id_by_name("pickup_date")
+            .unwrap();
+        metadata
+            .clone()
+            .into_builder(None)
+            .set_statistics(theta_statistics(snapshot, date, 7))
+            .build()
+            .unwrap()
+            .metadata
     }
 
     fn eager_column_stats_config() -> SessionConfig {

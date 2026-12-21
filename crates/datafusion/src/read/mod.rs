@@ -18,6 +18,7 @@
 mod file_scan_task_provider;
 pub(crate) mod predicate;
 pub(crate) mod scan;
+mod statistics;
 
 pub use file_scan_task_provider::{
     EagerFileScanTaskProvider, FileScanTaskProvider, FileScanTaskProviderBuilder,

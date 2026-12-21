@@ -17,7 +17,7 @@
 
 use datafusion::arrow::datatypes::Schema;
 use datafusion::common::stats::Precision;
-use datafusion::common::{HashMap, Result, Statistics, exec_err};
+use datafusion::common::{Result, Statistics, exec_err};
 use datafusion::physical_plan::Partitioning;
 use futures::StreamExt;
 use futures::stream::BoxStream;
@@ -27,20 +27,12 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
-use super::statistics::{bounded_ndv, column_statistics, returns_every_record};
+use crate::read::statistics::{column_statistics, returns_every_record};
 
-/// Files discovered before execution, in groups that each become one output
-/// partition. Group order and empty groups are retained.
-/// Row counts sum the retained file record counts. The sum is exact when every
-/// task reads a whole file with no row predicate and no deletes, and an upper
-/// bound otherwise. Optional file column metrics are aggregated for the requested
-/// assignment, with inexact estimates when tasks may filter rows. Snapshot NDVs
-/// apply to the complete scan produced by discovery.
+/// Reads files selected during query planning. Each group is one output partition.
 #[derive(Debug)]
 pub struct EagerFileScanTaskProvider {
     file_scan_tasks: Vec<Vec<FileScanTask>>,
-    // Snapshot NDVs are not additive. Only discovery installs these estimates.
-    pub(super) snapshot_ndvs: HashMap<i32, usize>,
 }
 
 impl EagerFileScanTaskProvider {
@@ -55,10 +47,7 @@ impl EagerFileScanTaskProvider {
                 "An Iceberg task provider requires at least one file group"
             );
         }
-        Ok(Self {
-            file_scan_tasks,
-            snapshot_ndvs: HashMap::new(),
-        })
+        Ok(Self { file_scan_tasks })
     }
 
     /// All file tasks, in partition order and then group order.
@@ -116,23 +105,7 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
             Some(rows) => Precision::Inexact(rows),
             None => Precision::Absent,
         };
-        let mut columns = column_statistics(tasks, schema);
-        // Use the snapshot estimate for the scan as a whole. Pruning can leave
-        // fewer rows than the snapshot has distinct values.
-        if !self.snapshot_ndvs.is_empty()
-            && (partition.is_none() || self.groups().len() == 1)
-            && let Some(task) = self.tasks().next()
-        {
-            for (field, column) in schema.fields().iter().zip(&mut columns) {
-                if let Some(id) = task.schema().field_id_by_name(field.name())
-                    && let Some(&ndv) = self.snapshot_ndvs.get(&id)
-                {
-                    let ndv = rows.map_or(ndv, |n| n.min(ndv));
-                    column.distinct_count =
-                        Precision::Inexact(bounded_ndv(ndv, column, id, self.tasks()));
-                }
-            }
-        }
+        let columns = column_statistics(tasks, schema);
         let total_byte_size = columns
             .iter()
             .map(|column| column.byte_size)

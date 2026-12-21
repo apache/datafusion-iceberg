@@ -15,14 +15,18 @@
 // specific language governing permissions and limitations
 // under the License.
 
+use crate::read::EagerFileScanTaskProvider;
+use crate::to_datafusion_error;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::Result;
 use datafusion::common::stats::Precision;
-use datafusion::common::{ColumnStatistics, HashMap, HashSet, ScalarValue, Statistics};
+use datafusion::common::{ColumnStatistics, HashSet, ScalarValue, Statistics};
 use iceberg::puffin::APACHE_DATASKETCHES_THETA_V1;
 use iceberg::scan::{FileScanTask, FileScanTaskColumnStats};
 use iceberg::spec::{
     Datum, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, Transform,
 };
+use std::collections::BTreeMap;
 
 fn covers_whole_file(task: &FileScanTask) -> bool {
     task.start() == 0 && task.length() == task.file_size_in_bytes()
@@ -142,20 +146,11 @@ fn file_column_statistics(
 }
 
 /// Tighten a snapshot estimate using the domain of the selected files.
-pub(super) fn bounded_ndv<'a>(
-    mut ndv: usize,
-    column: &ColumnStatistics,
+fn partition_ndv<'a>(
+    ndv: usize,
     field_id: i32,
     tasks: impl Iterator<Item = &'a FileScanTask>,
 ) -> usize {
-    if let (Some(min), Some(max)) =
-        (column.min_value.get_value(), column.max_value.get_value())
-        && (min.data_type().is_integer() || min.data_type() == DataType::Date32)
-        && let Some(width) = min.distance(max).and_then(|n| n.checked_add(1))
-    {
-        ndv = ndv.min(width);
-    }
-
     // Resolve the identity field in each file's own spec. An older spec may
     // omit it or use a different transform, invalidating the partition cap.
     let mut values = HashSet::new();
@@ -183,15 +178,18 @@ pub(super) fn bounded_ndv<'a>(
 pub(super) fn snapshot_ndvs(
     metadata: &TableMetadata,
     snapshot: Option<&SnapshotRef>,
-) -> HashMap<i32, usize> {
-    let mut ndvs = HashMap::new();
+    projected: &Schema,
+    eager: Option<&EagerFileScanTaskProvider>,
+) -> Result<BTreeMap<String, u64>> {
+    let mut ndvs = BTreeMap::new();
     let Some(snapshot) = snapshot else {
-        return ndvs;
+        return Ok(ndvs);
     };
     let Some(statistics) = metadata.statistics_for_snapshot(snapshot.snapshot_id())
     else {
-        return ndvs;
+        return Ok(ndvs);
     };
+    let schema = snapshot.schema(metadata).map_err(to_datafusion_error)?;
     for blob in &statistics.blob_metadata {
         if blob.r#type != APACHE_DATASKETCHES_THETA_V1
             || blob.snapshot_id != snapshot.snapshot_id()
@@ -206,10 +204,46 @@ pub(super) fn snapshot_ndvs(
             .get("ndv")
             .and_then(|value| value.parse().ok())
         {
-            ndvs.insert(*field, ndv);
+            let Some(name) = schema.name_by_field_id(*field) else {
+                continue;
+            };
+            if projected.column_with_name(name).is_some() {
+                let ndv = eager
+                    .map_or(ndv, |provider| partition_ndv(ndv, *field, provider.tasks()));
+                ndvs.insert(name.to_owned(), ndv as u64);
+            }
         }
     }
-    ndvs
+    Ok(ndvs)
+}
+
+pub(super) fn apply_snapshot_ndvs(
+    stats: &mut Statistics,
+    schema: &Schema,
+    ndvs: &BTreeMap<String, u64>,
+) {
+    for (name, estimate) in ndvs {
+        let Some((index, _)) = schema.column_with_name(name) else {
+            continue;
+        };
+        let column = &mut stats.column_statistics[index];
+        if column.distinct_count != Precision::Absent {
+            continue;
+        }
+        let mut ndv = usize::try_from(*estimate).unwrap_or(usize::MAX);
+        if let Some(rows) = stats.num_rows.get_value() {
+            ndv = ndv.min(*rows);
+        }
+        if let (Some(min), Some(max)) =
+            (column.min_value.get_value(), column.max_value.get_value())
+            && (min.data_type().is_integer() || min.data_type() == DataType::Date32)
+            && let Some(width) = min.distance(max).and_then(|n| n.checked_add(1))
+        {
+            ndv = ndv.min(width);
+        }
+
+        column.distinct_count = Precision::Inexact(ndv);
+    }
 }
 
 fn datum_to_scalar(datum: &Datum) -> Option<ScalarValue> {

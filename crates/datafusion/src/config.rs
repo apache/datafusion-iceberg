@@ -67,9 +67,8 @@ config_namespace! {
         /// Discover file tasks in TableProvider::scan instead of at execution, and
         /// split them across up to the session's target partitions.
         pub eager_file_planning: bool, default = false
-        /// Retain projected file column metrics for eager statistics. Snapshot Theta
-        /// NDVs apply only to the complete scan, not individual file assignments.
-        /// Lazy scans still report snapshot row estimates without column statistics.
+        /// Report snapshot distinct counts for the whole scan. Eager scans also
+        /// collect file metrics for the projected columns during file planning.
         pub column_stats_enabled: bool, default = false
         /// Maximum concurrent data files per output partition. Zero is treated as one.
         /// Set to `auto` to use Iceberg's execution-host parallelism.

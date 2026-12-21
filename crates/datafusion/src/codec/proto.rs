@@ -56,6 +56,9 @@ pub(super) struct IcebergScan {
     /// The provider's partition count, which the plan above the scan was built for.
     #[prost(uint64, tag = "7")]
     pub(super) partition_count: u64,
+    /// Whole-scan estimates keyed by projected column name.
+    #[prost(btree_map = "string, uint64", tag = "8")]
+    pub(super) snapshot_ndvs: std::collections::BTreeMap<String, u64>,
 }
 
 #[derive(Clone, PartialEq, Oneof)]
