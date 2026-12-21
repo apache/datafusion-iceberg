@@ -27,6 +27,7 @@ use datafusion::common::{
 use datafusion::datasource::TableProvider;
 use datafusion::error::Result;
 use datafusion::execution::TaskContext;
+use datafusion::physical_plan::ExecutionPlanProperties;
 use datafusion::prelude::SessionContext;
 use futures::TryStreamExt;
 use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
@@ -307,20 +308,21 @@ fn ensure_not_metadata_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Verifies that a table provider contains no data by scanning with LIMIT 1.
-/// Returns an error if the table has any rows.
+/// Verifies that a table provider contains no data across all partitions by
+/// scanning with LIMIT 1. Returns an error if any partition yields rows.
 async fn ensure_table_is_empty(table: &Arc<dyn TableProvider>) -> Result<()> {
     let session_ctx = SessionContext::new();
     let exec_plan = table.scan(&session_ctx.state(), None, &[], Some(1)).await?;
 
     let task_ctx = Arc::new(TaskContext::default());
-    let stream = exec_plan.execute(0, task_ctx)?;
-
-    let batches: Vec<_> = stream.try_collect().await?;
-    let has_data = batches.iter().any(|batch| batch.num_rows() > 0);
-
-    if has_data {
-        return exec_err!("register_table does not support tables with data.");
+    let partition_count = exec_plan.output_partitioning().partition_count();
+    for partition in 0..partition_count {
+        let mut stream = exec_plan.execute(partition, Arc::clone(&task_ctx))?;
+        while let Some(batch) = stream.try_next().await? {
+            if batch.num_rows() > 0 {
+                return exec_err!("register_table does not support tables with data.");
+            }
+        }
     }
 
     Ok(())
@@ -401,6 +403,64 @@ mod tests {
                 .contains("register_table does not support tables with data."),
             "Expected error about tables with data, got: {err}",
         );
+    }
+
+    #[tokio::test]
+    async fn test_register_table_with_data_in_later_partition_fails() {
+        let (schema_provider, _temp_dir) = create_test_schema_provider().await;
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let empty_batch = RecordBatch::new_empty(arrow_schema.clone());
+        let non_empty_batch = RecordBatch::try_new(
+            arrow_schema.clone(),
+            vec![
+                Arc::new(Int32Array::from(vec![2])),
+                Arc::new(StringArray::from(vec!["Bob"])),
+            ],
+        )
+        .unwrap();
+
+        for (table_name, partitions) in [
+            (
+                "empty_batch_then_data",
+                vec![vec![empty_batch.clone()], vec![non_empty_batch.clone()]],
+            ),
+            ("no_batches_then_data", vec![vec![], vec![non_empty_batch]]),
+        ] {
+            let mem_table = MemTable::try_new(arrow_schema.clone(), partitions).unwrap();
+            let err = schema_provider
+                .register_table(table_name.to_string(), Arc::new(mem_table))
+                .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("register_table does not support tables with data."),
+                "Expected error about tables with data for {table_name}, got: {err}",
+            );
+            assert!(!schema_provider.table_exist(table_name));
+            assert!(schema_provider.table(table_name).await.unwrap().is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn test_register_empty_multi_partition_table_succeeds() {
+        let (schema_provider, _temp_dir) = create_test_schema_provider().await;
+
+        let arrow_schema = Arc::new(ArrowSchema::new(vec![
+            Field::new("id", DataType::Int32, false),
+            Field::new("name", DataType::Utf8, true),
+        ]));
+        let empty_batch = RecordBatch::new_empty(arrow_schema.clone());
+        let mem_table =
+            MemTable::try_new(arrow_schema, vec![vec![empty_batch], vec![]]).unwrap();
+
+        let result = schema_provider
+            .register_table("empty_multi_partition".to_string(), Arc::new(mem_table));
+
+        assert!(result.is_ok(), "Expected success, got: {result:?}");
+        assert!(schema_provider.table_exist("empty_multi_partition"));
     }
 
     #[tokio::test]

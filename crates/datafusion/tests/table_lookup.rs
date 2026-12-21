@@ -365,4 +365,67 @@ mod tests {
 
         Ok(())
     }
+
+    #[tokio::test]
+    async fn refuses_ctas_when_first_partition_is_empty_and_later_has_rows() -> Result<()>
+    {
+        let (session, other_client) = setup().await?;
+
+        let single_partition_error = session
+            .sql("CREATE TABLE c.ns.u AS VALUES (1), (2)")
+            .await
+            .unwrap_err();
+        let multi_partition_error = session
+            .sql(
+                "CREATE TABLE c.ns.t AS \
+                 SELECT id FROM (VALUES (1)) t(id) WHERE id > 1 \
+                 UNION ALL \
+                 SELECT 2",
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(
+            multi_partition_error.to_string(),
+            single_partition_error.to_string(),
+        );
+        insta::assert_snapshot!(
+            multi_partition_error.to_string(),
+            @"Execution error: register_table does not support tables with data."
+        );
+
+        let namespace = NamespaceIdent::new("ns".to_string());
+        let tables = other_client
+            .fixtures
+            .catalog()
+            .list_tables(&namespace)
+            .await?;
+        assert!(tables.is_empty(), "{tables:?}");
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn allows_empty_multi_partition_ctas() -> Result<()> {
+        let (session, _) = setup().await?;
+
+        session
+            .sql(
+                "CREATE TABLE c.ns.t AS \
+                 SELECT id FROM (VALUES (1)) t(id) WHERE id > 1 \
+                 UNION ALL \
+                 SELECT id FROM (VALUES (2)) t(id) WHERE id > 2",
+            )
+            .await?;
+
+        let rows = session.sql("SELECT count(*) AS n FROM c.ns.t").await?;
+        insta::assert_snapshot!(rows, @r"
+    +---+
+    | n |
+    +---+
+    | 0 |
+    +---+
+    ");
+
+        Ok(())
+    }
 }
