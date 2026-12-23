@@ -25,7 +25,7 @@ use super::file_scan_task_provider::{FileScanTaskProvider, FileScanTaskProviderC
 use super::statistics::{apply_snapshot_ndvs, snapshot_ndvs};
 use crate::config::arrow_reader_options;
 use crate::{from_datafusion_error, to_datafusion_error};
-use iceberg::spec::{SnapshotRef, TableMetadata};
+use iceberg::spec::TableMetadata;
 
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::common::stats::Precision;
@@ -197,14 +197,15 @@ pub struct IcebergDataSourceBuilder {
 
 impl IcebergDataSourceBuilder {
     /// Uses the selected snapshot's distinct-value estimates for the complete scan.
+    /// With `None`, resolves field names using the table's current schema.
     pub fn with_snapshot_statistics(
         mut self,
         metadata: &TableMetadata,
-        snapshot: Option<&SnapshotRef>,
+        snapshot_id: Option<i64>,
     ) -> Result<Self> {
         let eager = (self.file_scan_task_provider.as_ref() as &dyn Any)
             .downcast_ref::<EagerFileScanTaskProvider>();
-        self.snapshot_ndvs = snapshot_ndvs(metadata, snapshot, &self.schema, eager)?;
+        self.snapshot_ndvs = snapshot_ndvs(metadata, snapshot_id, &self.schema, eager)?;
         Ok(self)
     }
 

@@ -20,12 +20,12 @@ use crate::to_datafusion_error;
 use datafusion::arrow::datatypes::{DataType, Field, Schema};
 use datafusion::common::Result;
 use datafusion::common::stats::Precision;
-use datafusion::common::{ColumnStatistics, HashSet, ScalarValue, Statistics};
+use datafusion::common::{
+    ColumnStatistics, HashSet, ScalarValue, Statistics, exec_datafusion_err,
+};
 use iceberg::puffin::APACHE_DATASKETCHES_THETA_V1;
 use iceberg::scan::{FileScanTask, FileScanTaskColumnStats};
-use iceberg::spec::{
-    Datum, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, Transform,
-};
+use iceberg::spec::{Datum, PrimitiveLiteral, PrimitiveType, TableMetadata, Transform};
 use std::collections::BTreeMap;
 
 fn covers_whole_file(task: &FileScanTask) -> bool {
@@ -179,22 +179,30 @@ fn cap_ndv_by_identity_partitions<'a>(
 /// Reads whole-snapshot NDVs from Theta sketch metadata without opening Puffin files.
 pub(super) fn snapshot_ndvs(
     metadata: &TableMetadata,
-    snapshot: Option<&SnapshotRef>,
+    snapshot_id: Option<i64>,
     projected: &Schema,
     eager: Option<&EagerFileScanTaskProvider>,
 ) -> Result<BTreeMap<String, u64>> {
     let mut ndvs = BTreeMap::new();
-    let Some(snapshot) = snapshot else {
+    let (snapshot_id, schema) = match snapshot_id {
+        Some(id) => {
+            let snapshot = metadata
+                .snapshot_by_id(id)
+                .ok_or_else(|| exec_datafusion_err!("snapshot id {id} not found"))?;
+            (id, snapshot.schema(metadata).map_err(to_datafusion_error)?)
+        }
+        None => {
+            let Some(id) = metadata.current_snapshot_id() else {
+                return Ok(ndvs);
+            };
+            (id, metadata.current_schema().clone())
+        }
+    };
+    let Some(statistics) = metadata.statistics_for_snapshot(snapshot_id) else {
         return Ok(ndvs);
     };
-    let Some(statistics) = metadata.statistics_for_snapshot(snapshot.snapshot_id())
-    else {
-        return Ok(ndvs);
-    };
-    let schema = snapshot.schema(metadata).map_err(to_datafusion_error)?;
     for blob in &statistics.blob_metadata {
-        if blob.r#type != APACHE_DATASKETCHES_THETA_V1
-            || blob.snapshot_id != snapshot.snapshot_id()
+        if blob.r#type != APACHE_DATASKETCHES_THETA_V1 || blob.snapshot_id != snapshot_id
         {
             continue;
         }

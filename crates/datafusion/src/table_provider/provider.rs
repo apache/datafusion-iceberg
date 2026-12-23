@@ -179,12 +179,7 @@ impl TableProvider for IcebergTableProvider {
         .with_fetch(limit);
         let config = IcebergDataFusionConfig::from_config_or_default(state.config());
         if config.execution.column_stats_enabled {
-            let metadata = table.metadata();
-            let snapshot = match snapshot_id {
-                Some(id) => metadata.snapshot_by_id(id),
-                None => metadata.current_snapshot(),
-            };
-            source = source.with_snapshot_statistics(metadata, snapshot)?;
+            source = source.with_snapshot_statistics(table.metadata(), snapshot_id)?;
         }
         Ok(DataSourceExec::from_data_source(source.build()?))
     }

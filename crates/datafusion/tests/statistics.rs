@@ -33,7 +33,10 @@ mod tests {
     use iceberg::TableIdent;
     use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
     use iceberg::puffin::APACHE_DATASKETCHES_THETA_V1;
-    use iceberg::spec::{BlobMetadata, DataFile, StatisticsFile, TableMetadata};
+    use iceberg::spec::{
+        BlobMetadata, DataFile, NestedField, PrimitiveType, Schema, StatisticsFile,
+        TableMetadata,
+    };
     use iceberg::table::Table;
     use iceberg::transaction::{ApplyTransactionAction, Transaction};
     use iceberg_datafusion::read::{
@@ -137,7 +140,13 @@ mod tests {
                 .build()?;
             builder = builder.with_catalog(name, Arc::new(catalog));
         }
-        let harness = builder.build().await?;
+        let current = IcebergCatalogProvider::static_builder()
+            .add_static_table(table)
+            .build()?;
+        let harness = builder
+            .with_catalog("latest", Arc::new(current))
+            .build()
+            .await?;
         let sql = "SELECT value FROM original.default.items";
         let plan = harness.physical_plan(sql).await?;
         let original = iceberg_source(&plan).unwrap();
@@ -168,6 +177,7 @@ mod tests {
             "SELECT value FROM original.default.items WHERE value >= 50",
             "SELECT id, value FROM deleted.default.items",
             "SELECT value FROM incomplete.default.items",
+            "SELECT value, renamed_value FROM latest.default.items",
         ] {
             let plan = harness.physical_plan(sql).await?;
             let source = iceberg_source(&plan).unwrap();
@@ -186,6 +196,8 @@ mod tests {
         Rows=Inexact(8), Bytes=Inexact(128), [(Col[0]: Min=Inexact(Int64(1)) Max=Inexact(Int64(10)) Null=Exact(0) ScanBytes=Inexact(64)),(Col[1]: Min=Inexact(Int64(10)) Max=Inexact(Int64(60)) Null=Inexact(4) ScanBytes=Inexact(64))]
         SELECT value FROM incomplete.default.items
         Rows=Inexact(10), Bytes=Inexact(80), [(Col[0]: Distinct=Inexact(6) ScanBytes=Inexact(80))]
+        SELECT value, renamed_value FROM latest.default.items
+        Rows=Inexact(10), Bytes=Inexact(160), [(Col[0]: ScanBytes=Inexact(80)),(Col[1]: Distinct=Inexact(6) ScanBytes=Inexact(80))]
         ");
 
         // Put the all-null file first and retain an empty partition.
@@ -429,7 +441,21 @@ mod tests {
             .apply(tx)?
             .commit(fixture.catalog().as_ref())
             .await?;
-        Ok((table, files))
+        // After snapshot 3, rename value to renamed_value and reuse its name for id.
+        let renamed = Schema::builder()
+            .with_fields([
+                NestedField::optional(1, "value", PrimitiveType::Long).into(),
+                NestedField::optional(2, "renamed_value", PrimitiveType::Long).into(),
+            ])
+            .build()?;
+        let metadata = table
+            .metadata()
+            .clone()
+            .into_builder(None)
+            .add_current_schema(renamed)?
+            .build()?
+            .metadata;
+        Ok((table.into_builder().metadata(metadata).build()?, files))
     }
 
     fn theta_statistics(snapshot_id: i64, field_id: i32, ndv: usize) -> StatisticsFile {
