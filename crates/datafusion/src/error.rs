@@ -16,7 +16,7 @@
 // under the License.
 
 use datafusion::error::DataFusionError;
-use iceberg::{Error, ErrorKind};
+use iceberg::{CommitErrorKind, Error, ErrorKind};
 
 /// Converts a datafusion error into an iceberg error.
 pub fn from_datafusion_error(error: DataFusionError) -> Error {
@@ -67,7 +67,8 @@ fn parse_iceberg_error_kind(context: &str) -> Option<ErrorKind> {
         "NamespaceNotFound" => Some(ErrorKind::NamespaceNotFound),
         "TableNotFound" => Some(ErrorKind::TableNotFound),
         "FeatureUnsupported" => Some(ErrorKind::FeatureUnsupported),
-        "CatalogCommitConflicts" => Some(ErrorKind::CatalogCommitConflicts),
+        "CommitConflict" => Some(ErrorKind::Commit(CommitErrorKind::Conflict)),
+        "CommitStateUnknown" => Some(ErrorKind::Commit(CommitErrorKind::StateUnknown)),
         _ => None,
     }
 }
@@ -87,7 +88,7 @@ fn strip_error_kind(kind: ErrorKind, message: &str) -> String {
 #[cfg(test)]
 mod tests {
     use datafusion::error::DataFusionError;
-    use iceberg::{Error, ErrorKind};
+    use iceberg::{CommitErrorKind, Error, ErrorKind};
 
     use super::{from_datafusion_error, to_datafusion_error};
 
@@ -98,6 +99,18 @@ mod tests {
 
         assert_eq!(roundtripped.kind(), ErrorKind::DataInvalid);
         assert_eq!(roundtripped.to_string(), "DataInvalid => invalid manifest");
+    }
+
+    #[test]
+    fn roundtrips_commit_error_kinds() {
+        for cause in [CommitErrorKind::Conflict, CommitErrorKind::StateUnknown] {
+            let kind = ErrorKind::Commit(cause);
+            let error = Error::new(kind, "commit failed");
+            let roundtripped = from_datafusion_error(to_datafusion_error(error));
+
+            assert_eq!(roundtripped.kind(), kind);
+            assert_eq!(roundtripped.message(), "commit failed");
+        }
     }
 
     #[test]
