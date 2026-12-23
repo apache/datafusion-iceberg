@@ -67,6 +67,9 @@ config_namespace! {
         /// Discover file tasks in TableProvider::scan instead of at execution, and
         /// split them across up to the session's target partitions.
         pub eager_file_planning: bool, default = false
+        /// Report snapshot distinct counts for the whole scan. Eager scans also
+        /// collect file metrics for the projected columns during file planning.
+        pub column_stats_enabled: bool, default = false
         /// Maximum concurrent data files per output partition. Zero is treated as one.
         /// Set to `auto` to use Iceberg's execution-host parallelism.
         pub data_file_concurrency_limit: DataFileConcurrencyLimit, default = DataFileConcurrencyLimit::default()

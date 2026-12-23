@@ -16,12 +16,16 @@
 // under the License.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::fmt::{Debug, Formatter};
 use std::sync::Arc;
 
+use super::EagerFileScanTaskProvider;
 use super::file_scan_task_provider::{FileScanTaskProvider, FileScanTaskProviderContext};
+use super::statistics::{apply_snapshot_ndvs, snapshot_ndvs};
 use crate::config::arrow_reader_options;
 use crate::{from_datafusion_error, to_datafusion_error};
+use iceberg::spec::TableMetadata;
 
 use datafusion::arrow::datatypes::SchemaRef as ArrowSchemaRef;
 use datafusion::common::stats::Precision;
@@ -57,6 +61,7 @@ pub struct IcebergDataSource {
     file_io: FileIO,
     reader: ArrowReader,
     fetch: Option<usize>,
+    snapshot_ndvs: BTreeMap<String, u64>,
     file_scan_task_provider: Arc<dyn FileScanTaskProvider>,
     metrics: ExecutionPlanMetricsSet,
 }
@@ -102,6 +107,7 @@ impl IcebergDataSource {
             file_io,
             reader: reader.with_options(arrow_reader_options(config)).build(),
             fetch: None,
+            snapshot_ndvs: BTreeMap::new(),
             file_scan_task_provider,
         }
     }
@@ -124,13 +130,19 @@ impl IcebergDataSource {
         self.fetch
     }
 
+    #[cfg(feature = "proto")]
+    pub(crate) fn snapshot_ndvs(&self) -> &BTreeMap<String, u64> {
+        &self.snapshot_ndvs
+    }
+
     /// Supplies the files this source reads. Downcast to inspect a concrete provider.
     pub fn file_scan_task_provider(&self) -> &dyn FileScanTaskProvider {
         self.file_scan_task_provider.as_ref()
     }
 
     /// Replaces task delivery while retaining the reader, schema and fetch, and
-    /// resetting metrics. Tasks must produce this source's projected schema.
+    /// resetting metrics. A new assignment drops whole-scan NDV estimates.
+    /// Tasks must produce this source's projected schema.
     /// Returns an error if the provider advertises no output partitions.
     pub fn with_file_scan_task_provider(
         &self,
@@ -139,6 +151,7 @@ impl IcebergDataSource {
         validate_provider(file_scan_task_provider.as_ref())?;
         Ok(Self {
             file_scan_task_provider,
+            snapshot_ndvs: BTreeMap::new(),
             metrics: Default::default(),
             ..self.clone()
         })
@@ -178,10 +191,30 @@ pub struct IcebergDataSourceBuilder {
     file_io: FileIO,
     reader: ArrowReader,
     fetch: Option<usize>,
+    snapshot_ndvs: BTreeMap<String, u64>,
     file_scan_task_provider: Arc<dyn FileScanTaskProvider>,
 }
 
 impl IcebergDataSourceBuilder {
+    /// Uses the selected snapshot's distinct-value estimates for the complete scan.
+    /// With `None`, resolves field names using the table's current schema.
+    pub fn with_snapshot_statistics(
+        mut self,
+        metadata: &TableMetadata,
+        snapshot_id: Option<i64>,
+    ) -> Result<Self> {
+        let eager = (self.file_scan_task_provider.as_ref() as &dyn Any)
+            .downcast_ref::<EagerFileScanTaskProvider>();
+        self.snapshot_ndvs = snapshot_ndvs(metadata, snapshot_id, &self.schema, eager)?;
+        Ok(self)
+    }
+
+    #[cfg(feature = "proto")]
+    pub(crate) fn with_snapshot_ndvs(mut self, ndvs: BTreeMap<String, u64>) -> Self {
+        self.snapshot_ndvs = ndvs;
+        self
+    }
+
     /// Uses an explicitly configured, shared reader instead of session defaults.
     /// Its FileIO must match the FileIO supplied at builder construction. Retaining
     /// a reader also retains its cached delete files across output partitions.
@@ -205,6 +238,7 @@ impl IcebergDataSourceBuilder {
             file_io: self.file_io,
             reader: self.reader,
             fetch: self.fetch,
+            snapshot_ndvs: self.snapshot_ndvs,
             file_scan_task_provider: self.file_scan_task_provider,
             metrics: Default::default(),
         })
@@ -353,6 +387,9 @@ impl DataSource for IcebergDataSource {
                 statistics.column_statistics.len(),
                 self.schema.fields().len()
             );
+        }
+        if partition.is_none() || partitions == 1 {
+            apply_snapshot_ndvs(&mut statistics, &self.schema, &self.snapshot_ndvs);
         }
         let fetch = if partition.is_none() && partitions > 1 {
             // Fetch is enforced independently in each partition. Without its row

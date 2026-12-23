@@ -34,6 +34,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::table::Table;
 use iceberg::{Catalog, TableIdent};
 
+use crate::IcebergDataFusionConfig;
 use crate::read::{FileScanTaskProviderBuilder, IcebergDataSource};
 use crate::to_datafusion_error;
 use crate::write::commit::IcebergCommitSink;
@@ -168,16 +169,19 @@ impl TableProvider for IcebergTableProvider {
         .with_filters(filters)
         .build()
         .await?;
-        let source = IcebergDataSource::builder(
+        let mut source = IcebergDataSource::builder(
             state.config(),
             schema,
             table.file_io().clone(),
             table.reader_builder(),
             tasks,
         )
-        .with_fetch(limit)
-        .build()?;
-        Ok(DataSourceExec::from_data_source(source))
+        .with_fetch(limit);
+        let config = IcebergDataFusionConfig::from_config_or_default(state.config());
+        if config.execution.column_stats_enabled {
+            source = source.with_snapshot_statistics(table.metadata(), snapshot_id)?;
+        }
+        Ok(DataSourceExec::from_data_source(source.build()?))
     }
 
     fn supports_filters_pushdown(

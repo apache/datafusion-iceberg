@@ -675,7 +675,7 @@ async fn eager_harness(
 }
 
 /// Encodes `plan` with `codec`, and decodes it in `worker`'s session.
-fn round_trip(
+pub(super) fn round_trip(
     plan: &Arc<dyn ExecutionPlan>,
     codec: &IcebergPhysicalCodec,
     worker: &TaskContext,

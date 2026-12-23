@@ -27,12 +27,9 @@ use std::fmt::Formatter;
 use std::sync::Arc;
 
 use super::provider::{FileScanTaskProvider, FileScanTaskProviderContext};
+use crate::read::statistics::{column_statistics, returns_every_record};
 
-/// Files discovered before execution, in groups that each become one output
-/// partition. Group order and empty groups are retained.
-/// Row counts sum the retained file record counts. The sum is exact when every
-/// task reads a whole file with no row predicate and no deletes, and an upper
-/// bound otherwise.
+/// Reads files selected during query planning. Each group is one output partition.
 #[derive(Debug)]
 pub struct EagerFileScanTaskProvider {
     file_scan_tasks: Vec<Vec<FileScanTask>>,
@@ -96,19 +93,29 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
             Some(partition) => &self.groups()[partition..=partition],
             None => self.groups(),
         };
-        let rows = groups.iter().flatten().try_fold(0_usize, |rows, task| {
+        let tasks = groups.iter().flatten();
+        let rows = tasks.clone().try_fold(0_usize, |rows, task| {
             rows.checked_add(usize::try_from(task.record_count()?).ok()?)
         });
+        let all_records = tasks.clone().all(returns_every_record);
         // Predicates and deletes may reduce a positive count, but cannot add rows.
         let num_rows = match rows {
             Some(0) => Precision::Exact(0),
-            Some(rows) if groups.iter().flatten().all(returns_every_record) => {
-                Precision::Exact(rows)
-            }
+            Some(rows) if all_records => Precision::Exact(rows),
             Some(rows) => Precision::Inexact(rows),
             None => Precision::Absent,
         };
-        Ok(Statistics::new_unknown(schema).with_num_rows(num_rows))
+        let columns = column_statistics(tasks, schema);
+        let total_byte_size = columns
+            .iter()
+            .map(|column| column.byte_size)
+            .reduce(|total, bytes| total.add(&bytes))
+            .unwrap_or(Precision::Absent);
+        Ok(Statistics {
+            num_rows,
+            total_byte_size,
+            column_statistics: columns,
+        })
     }
 
     fn fmt_as(&self, f: &mut Formatter) -> std::fmt::Result {
@@ -133,15 +140,6 @@ impl FileScanTaskProvider for EagerFileScanTaskProvider {
         }
         Ok(())
     }
-}
-
-/// Whether `task` reads a whole file with no row predicate and no deletes, so it
-/// returns exactly its record count.
-fn returns_every_record(task: &FileScanTask) -> bool {
-    task.predicate().is_none()
-        && task.deletes().is_empty()
-        && task.start() == 0
-        && task.length() == task.file_size_in_bytes()
 }
 
 #[cfg(test)]

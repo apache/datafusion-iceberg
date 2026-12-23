@@ -117,6 +117,7 @@ impl IcebergPhysicalCodec {
     fn encode_scan(&self, source: &IcebergDataSource) -> Result<IcebergScan> {
         let provider = source.file_scan_task_provider();
         Ok(IcebergScan {
+            snapshot_ndvs: source.snapshot_ndvs().clone(),
             schema: Some(source.schema().as_ref().try_into()?),
             fetch: source.fetch().map(|fetch| fetch as u64),
             file_io: Some(self.encode_file_io(source.file_io())?),
@@ -160,6 +161,7 @@ impl IcebergPhysicalCodec {
             provider,
         )
         .with_fetch(fetch)
+        .with_snapshot_ndvs(scan.snapshot_ndvs)
         .build()
     }
 

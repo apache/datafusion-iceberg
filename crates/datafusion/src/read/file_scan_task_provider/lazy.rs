@@ -30,6 +30,7 @@ use datafusion::prelude::Expr;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::expr::Predicate;
+use iceberg::metadata_columns::is_metadata_column_name;
 use iceberg::scan::{FileScanTask, FileScanTaskStream, TableScan};
 use iceberg::spec::SnapshotRef;
 use iceberg::table::Table;
@@ -53,7 +54,6 @@ pub struct LazyFileScanTaskProvider {
     scan: Arc<TableScan>,
     schema: SchemaRef,
     snapshot_id: Option<i64>,
-    projection: Vec<String>,
     predicate: Option<Predicate>,
     target_partitions: usize,
 }
@@ -102,49 +102,32 @@ impl PartitionedFanout {
 }
 
 impl LazyFileScanTaskProvider {
-    /// Collects the planned tasks into round-robin groups, using the
-    /// context's target partition count. The result no longer retains the table.
-    /// Empty discovery produces one empty group. Dropping this future drops the
-    /// discovery stream; this method does not spawn a background collector.
+    /// Plans the files now and assigns them round-robin across the requested
+    /// partitions. An empty scan has one empty partition.
     pub async fn into_eager(
         self,
         context: Arc<TaskContext>,
     ) -> Result<EagerFileScanTaskProvider> {
-        let target = context.session_config().target_partitions();
-        if target == 0 {
-            return exec_err!(
-                "Iceberg eager planning requires at least one target partition"
-            );
-        }
-        let mut tasks = self.scan.plan_files().await.map_err(to_datafusion_error)?;
-        let mut groups = Vec::new();
-        let mut partition = 0;
-        while let Some(task) = tasks.try_next().await.map_err(to_datafusion_error)? {
-            if partition == groups.len() {
-                groups.push(Vec::new());
-            }
-            groups[partition].push(task);
-            partition = (partition + 1) % target;
-        }
-        if groups.is_empty() {
-            groups.push(Vec::new());
-        }
-        EagerFileScanTaskProvider::try_new(groups)
+        FileScanTaskProviderBuilder::new(context, self.table, self.schema)
+            .with_snapshot_id(self.snapshot_id)
+            .with_predicate(self.predicate)
+            .build_eager()
+            .await
     }
 
-    /// Table retained for discovery, including its metadata and storage access.
+    /// The table used to plan this scan.
     pub fn table(&self) -> &Table {
         &self.table
     }
 
-    /// Output schema after projection, matching the columns selected by discovery.
+    /// Output schema after projection.
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
     }
 
-    /// Names of the columns selected during discovery, in output schema order.
+    /// Selected column names in output order.
     pub fn projection(&self) -> &[String] {
-        &self.projection
+        self.scan.column_names().unwrap_or_default()
     }
 
     /// Explicit snapshot selection, or `None` if the current snapshot was requested.
@@ -153,7 +136,7 @@ impl LazyFileScanTaskProvider {
         self.snapshot_id
     }
 
-    /// Snapshot resolved during planning, shared by discovery and statistics.
+    /// Snapshot selected for this scan.
     /// Returns `None` only if the table has no current snapshot.
     pub fn snapshot(&self) -> Option<&SnapshotRef> {
         self.scan.snapshot()
@@ -233,52 +216,87 @@ impl FileScanTaskProviderBuilder {
     }
 
     /// Resolves the snapshot, validates projection and builds the configured provider.
-    /// Lazy mode performs no file discovery; eager mode awaits [`LazyFileScanTaskProvider::into_eager`].
+    /// Lazy scans plan files during execution. Eager scans collect the files here.
     ///
     /// # Errors
     ///
     /// Returns an error if the snapshot does not exist, projection or predicate
     /// binding fails, or eager file discovery fails.
     pub async fn build(self) -> Result<Arc<dyn FileScanTaskProvider>> {
-        let projection: Vec<String> = self
-            .projected_schema
-            .fields()
-            .iter()
-            .map(|field| field.name().clone())
-            .collect();
-        let target_partitions = self.context.session_config().target_partitions();
+        let config = self.context.session_config();
+        let target_partitions = config.target_partitions();
         if target_partitions == 0 {
             return exec_err!(
                 "Iceberg file planning requires at least one target partition"
             );
         }
-        // TableScan resolves and retains the snapshot without discovering files.
-        // Keep that same scan for execution and its snapshot for statistics.
-        let mut scan = self.table.scan().select(&projection);
+        let execution =
+            &IcebergDataFusionConfig::from_config_or_default(config).execution;
+        if execution.eager_file_planning {
+            return Ok(Arc::new(self.build_eager().await?));
+        }
+        let scan = self.table_scan(false)?;
+        Ok(Arc::new(LazyFileScanTaskProvider {
+            table: self.table,
+            scan: Arc::new(scan),
+            schema: self.projected_schema,
+            snapshot_id: self.snapshot_id,
+            predicate: self.predicate,
+            target_partitions,
+        }))
+    }
+
+    async fn build_eager(self) -> Result<EagerFileScanTaskProvider> {
+        let config = self.context.session_config();
+        let target = config.target_partitions();
+        if target == 0 {
+            return exec_err!(
+                "Iceberg eager planning requires at least one target partition"
+            );
+        }
+        let execution =
+            &IcebergDataFusionConfig::from_config_or_default(config).execution;
+        let scan = self.table_scan(execution.column_stats_enabled)?;
+        let mut tasks = scan.plan_files().await.map_err(to_datafusion_error)?;
+        let mut groups = Vec::new();
+        let mut partition = 0;
+        while let Some(task) = tasks.try_next().await.map_err(to_datafusion_error)? {
+            if partition == groups.len() {
+                groups.push(Vec::new());
+            }
+            groups[partition].push(task);
+            partition = (partition + 1) % target;
+        }
+        if groups.is_empty() {
+            groups.push(Vec::new());
+        }
+        EagerFileScanTaskProvider::try_new(groups)
+    }
+
+    fn table_scan(&self, column_stats_enabled: bool) -> Result<TableScan> {
+        let fields = self.projected_schema.fields();
+        let mut scan = self
+            .table
+            .scan()
+            .select(fields.iter().map(|field| field.name()));
+        if column_stats_enabled {
+            scan = scan.with_column_stats(
+                fields
+                    .iter()
+                    .filter(|field| {
+                        !field.data_type().is_nested()
+                            && !is_metadata_column_name(field.name())
+                    })
+                    .map(|field| field.name()),
+            );
+        }
         if let Some(snapshot_id) = self.snapshot_id {
             scan = scan.snapshot_id(snapshot_id);
         }
         if let Some(predicate) = &self.predicate {
             scan = scan.with_filter(predicate.clone());
         }
-        let scan = Arc::new(scan.build().map_err(to_datafusion_error)?);
-        let discovery = LazyFileScanTaskProvider {
-            table: self.table,
-            scan,
-            schema: self.projected_schema,
-            projection,
-            snapshot_id: self.snapshot_id,
-            predicate: self.predicate,
-            target_partitions,
-        };
-        if IcebergDataFusionConfig::from_config_or_default(self.context.session_config())
-            .execution
-            .eager_file_planning
-        {
-            Ok(Arc::new(discovery.into_eager(self.context).await?))
-        } else {
-            Ok(Arc::new(discovery))
-        }
+        scan.build().map_err(to_datafusion_error)
     }
 }
 
