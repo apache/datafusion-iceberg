@@ -48,4 +48,5 @@ github:
           - "Format"
           - "Clippy"
           - "Test"
+          - "RAT"
           - "asf-allowlist-check"
