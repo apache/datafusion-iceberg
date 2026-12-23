@@ -78,6 +78,18 @@ it does not create one. For catalog-backed access and inserts, register an
 [catalog provider](crates/datafusion/tests/catalog_provider.rs) and
 [insert](crates/datafusion/tests/insert_into.rs) tests for examples.
 
+To read a historical snapshot, set `iceberg.snapshot_id` on the external table:
+
+```sql
+CREATE EXTERNAL TABLE orders STORED AS ICEBERG
+LOCATION '/warehouse/orders/metadata/v2.metadata.json'
+OPTIONS ('iceberg.snapshot_id' '12345');
+```
+
+The snapshot selects both schema and data. Omitting the option retains the current
+snapshot behavior. Invalid or missing snapshot IDs produce an error. The factory
+removes this option before passing the remaining options to FileIO.
+
 ## Register an Iceberg catalog
 
 Pass a REST client, an in-memory catalog, or a caching wrapper to

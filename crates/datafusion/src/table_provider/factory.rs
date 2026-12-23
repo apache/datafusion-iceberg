@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use datafusion::catalog::{Session, TableProvider, TableProviderFactory};
-use datafusion::common::{TableReference, not_impl_err};
+use datafusion::common::{TableReference, not_impl_err, plan_datafusion_err};
 use datafusion::error::Result;
 use datafusion::logical_expr::CreateExternalTable;
 use iceberg::TableIdent;
@@ -126,7 +126,18 @@ impl TableProviderFactory for IcebergTableProviderFactory {
         let metadata_file_path = check_cmd(cmd)?;
 
         let table_name = &cmd.name;
-        let options = &cmd.options;
+        let mut options = cmd.options.clone();
+        // Snapshot selection belongs to the table provider, not its storage.
+        let snapshot_id = options
+            .remove("iceberg.snapshot_id")
+            .map(|id| {
+                id.parse::<i64>().map_err(|error| {
+                    plan_datafusion_err!(
+                        "iceberg.snapshot_id must be a valid Iceberg snapshot ID: {error}"
+                    )
+                })
+            })
+            .transpose()?;
 
         let table_name_with_ns = complement_namespace_if_necessary(table_name);
 
@@ -138,13 +149,13 @@ impl TableProviderFactory for IcebergTableProviderFactory {
         let table = create_static_table(
             table_name_with_ns,
             metadata_file_path,
-            options,
+            &options,
             storage_factory,
         )
         .await?
         .into_table();
 
-        let provider = IcebergTableProvider::from_table(table, None)?;
+        let provider = IcebergTableProvider::from_table(table, snapshot_id)?;
 
         Ok(Arc::new(provider))
     }
