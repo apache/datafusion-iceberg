@@ -262,7 +262,15 @@ impl ScalarUDFImpl for TransformFunction {
         let (_, value) = self.split(inputs)?;
         let keeps_order = match self.kind {
             Kind::Bucket => false,
-            Kind::Truncate => !value.range.data_type().is_integer(),
+            // Some expressions, such as `CASE`, don't report their type here, so
+            // list the types that keep their order.
+            Kind::Truncate => matches!(
+                value.range.data_type(),
+                DataType::Decimal128(..)
+                    | DataType::Utf8
+                    | DataType::LargeUtf8
+                    | DataType::Binary
+            ),
             Kind::Year | Kind::Month | Kind::Day | Kind::Hour => true,
         };
         Ok(if keeps_order {
@@ -652,6 +660,31 @@ mod tests {
             actual.push((name, sort(&output, None)? == output));
         }
         assert_eq!(declared, actual);
+        Ok(())
+    }
+
+    /// A `CASE` doesn't report its type to `output_ordering`. Truncating it must
+    /// still sort, because the integer minimum wraps to the largest value.
+    #[tokio::test]
+    async fn sorts_by_truncate_of_an_expression_without_a_known_type() -> Result<()> {
+        let value = "CASE WHEN x < 0 THEN x ELSE x END";
+        let table = query(&format!(
+            "SELECT x, iceberg_truncate(10, {value}) AS truncated
+             FROM (SELECT arrow_cast(column1, 'Int32') AS x
+                   FROM (VALUES (-2147483648), (-2147483640), (5))
+                   ORDER BY {value} LIMIT 3)
+             ORDER BY iceberg_truncate(10, {value})"
+        ))
+        .await?;
+        insta::assert_snapshot!(table, @"
+        +-------------+-------------+
+        | x           | truncated   |
+        +-------------+-------------+
+        | -2147483640 | -2147483640 |
+        | 5           | 0           |
+        | -2147483648 | 2147483646  |
+        +-------------+-------------+
+        ");
         Ok(())
     }
 }
