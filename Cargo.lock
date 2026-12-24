@@ -3408,7 +3408,7 @@ dependencies = [
 [[package]]
 name = "iceberg"
 version = "0.10.1"
-source = "git+https://github.com/apache/iceberg-rust?rev=0c6e6b64a8963ca21d4646352a242771aa2dfa52#0c6e6b64a8963ca21d4646352a242771aa2dfa52"
+source = "git+https://github.com/apache/iceberg-rust?rev=48fa6bee0fbcf823b6b04108e4ffaeef40a8fd4a#48fa6bee0fbcf823b6b04108e4ffaeef40a8fd4a"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -3469,11 +3469,10 @@ dependencies = [
 [[package]]
 name = "iceberg-catalog-rest"
 version = "0.10.1"
-source = "git+https://github.com/apache/iceberg-rust?rev=0c6e6b64a8963ca21d4646352a242771aa2dfa52#0c6e6b64a8963ca21d4646352a242771aa2dfa52"
+source = "git+https://github.com/apache/iceberg-rust?rev=48fa6bee0fbcf823b6b04108e4ffaeef40a8fd4a#48fa6bee0fbcf823b6b04108e4ffaeef40a8fd4a"
 dependencies = [
  "async-trait",
  "chrono",
- "flate2",
  "http 1.5.0",
  "iceberg",
  "iceberg-property-macro",
@@ -3554,7 +3553,7 @@ dependencies = [
 [[package]]
 name = "iceberg-property-macro"
 version = "0.10.1"
-source = "git+https://github.com/apache/iceberg-rust?rev=0c6e6b64a8963ca21d4646352a242771aa2dfa52#0c6e6b64a8963ca21d4646352a242771aa2dfa52"
+source = "git+https://github.com/apache/iceberg-rust?rev=48fa6bee0fbcf823b6b04108e4ffaeef40a8fd4a#48fa6bee0fbcf823b6b04108e4ffaeef40a8fd4a"
 dependencies = [
  "proc-macro2",
  "quote",

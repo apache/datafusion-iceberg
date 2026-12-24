@@ -29,7 +29,10 @@ use datafusion::arrow::datatypes::DataType;
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::error::DataFusionError;
+use datafusion::execution::SessionStateBuilder;
 use datafusion::execution::context::{SessionConfig, SessionContext};
+use datafusion::execution::memory_pool::{GreedyMemoryPool, MemoryPool};
+use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::logical_expr::dml::InsertOp;
 use datafusion::physical_plan::{collect, displayable, empty::EmptyExec};
 use futures::TryStreamExt;
@@ -549,6 +552,16 @@ async fn insert_harness(
     fields: impl IntoIterator<Item = (&'static str, Transform)>,
     properties: &[(&str, &str)],
 ) -> Result<IcebergTestHarness, Box<dyn Error>> {
+    insert_harness_with_session(fixtures, fields, properties, |state| state).await
+}
+
+/// [`insert_harness`] in a session that `session` configures.
+async fn insert_harness_with_session(
+    fixtures: &FixtureCatalog,
+    fields: impl IntoIterator<Item = (&'static str, Transform)>,
+    properties: &[(&str, &str)],
+    session: impl FnOnce(SessionStateBuilder) -> SessionStateBuilder + 'static,
+) -> Result<IcebergTestHarness, Box<dyn Error>> {
     let mut table = fixtures.table(
         TableIdent::from_strs(["default", "t"])?,
         Schema::builder()
@@ -568,6 +581,7 @@ async fn insert_harness(
     }
     table.create().await?;
     Ok(IcebergTestHarness::builder()
+        .with_session_extension(session)
         .with_catalog(
             "iceberg",
             Arc::new(
@@ -1122,4 +1136,49 @@ async fn test_insert_into_partitioned_source() -> Result<(), Box<dyn Error>> {
     ");
 
     Ok(())
+}
+
+/// Each partition the fanout writer has open holds a row group in memory, which
+/// it reserves from the pool, so an insert into more partitions than the pool
+/// can hold fails rather than exceeding it.
+#[tokio::test]
+async fn fails_fanout_inserts_that_exceed_the_memory_pool() -> Result<(), Box<dyn Error>>
+{
+    let rows = (0..1000)
+        .map(|id| format!("({id}, {})", id % 100))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let insert = format!("INSERT INTO iceberg.default.t VALUES {rows}");
+
+    let pool = Arc::new(GreedyMemoryPool::new(1 << 20));
+    let error = insert_with_pool(&insert, pool.clone()).await?.unwrap_err();
+    let DataFusionError::ResourcesExhausted(message) = error.find_root() else {
+        panic!("expected ResourcesExhausted, got {error}");
+    };
+    assert!(message.contains("for IcebergWriteExec[0]"), "{message}");
+    assert_eq!(pool.reserved(), 0);
+
+    let pool = Arc::new(GreedyMemoryPool::new(1 << 30));
+    insert_with_pool(&insert, pool.clone()).await??;
+    assert_eq!(pool.reserved(), 0);
+
+    Ok(())
+}
+
+async fn insert_with_pool(
+    insert: &str,
+    pool: Arc<dyn MemoryPool>,
+) -> Result<Result<(String, String), DataFusionError>, Box<dyn Error>> {
+    let runtime = RuntimeEnvBuilder::new()
+        .with_memory_pool(pool)
+        .build_arc()?;
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = insert_harness_with_session(
+        &fixtures,
+        [("cat", Transform::Identity)],
+        &[("write.datafusion.fanout.enabled", "true")],
+        move |state| state.with_runtime_env(runtime),
+    )
+    .await?;
+    Ok(harness.query(insert).await)
 }
