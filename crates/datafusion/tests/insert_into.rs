@@ -25,13 +25,15 @@ use std::sync::Arc;
 use datafusion::arrow::array::{
     Array, ArrayRef, Int32Array, RecordBatch, StringArray, UInt64Array,
 };
-use datafusion::arrow::datatypes::DataType;
+use datafusion::arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
 use datafusion::arrow::util::pretty::pretty_format_batches;
 use datafusion::datasource::{MemTable, TableProvider};
 use datafusion::error::DataFusionError;
 use datafusion::execution::context::{SessionConfig, SessionContext};
 use datafusion::logical_expr::dml::InsertOp;
-use datafusion::physical_plan::{collect, displayable, empty::EmptyExec};
+use datafusion::physical_plan::empty::EmptyExec;
+use datafusion::physical_plan::execution_plan::replace_children_if_necessary;
+use datafusion::physical_plan::{collect, displayable};
 use futures::TryStreamExt;
 use iceberg::TableIdent;
 use iceberg::spec::{
@@ -40,7 +42,9 @@ use iceberg::spec::{
 };
 use iceberg_datafusion::write::IcebergWriteExec;
 use iceberg_datafusion::{IcebergCatalogProvider, IcebergTableProvider};
-use iceberg_datafusion_test_tools::{FixtureCatalog, IcebergTestHarness, display_schema};
+use iceberg_datafusion_test_tools::{
+    FixtureCatalog, IcebergTestHarness, TableBuilder, display_schema,
+};
 
 #[tokio::test]
 async fn test_insert_into() -> Result<(), Box<dyn Error>> {
@@ -429,7 +433,7 @@ async fn test_insert_into_partitioned() -> Result<(), Box<dyn Error>> {
 
     let batches = df.collect().await.unwrap();
 
-    // Verify the data - note that _partition column should NOT be present
+    // Verify the data
     insta::assert_snapshot!(display_schema(&batches[0].schema()), @r#"
     Field { "id": Int32, metadata: {"PARQUET:field_id": "1"} }
     Field { "category": Utf8, metadata: {"PARQUET:field_id": "2"} }
@@ -544,28 +548,52 @@ async fn rejects_non_append_inserts() -> Result<(), Box<dyn Error>> {
 /// The rows the insert tests write, in a single input partition.
 const ROWS: &str = "VALUES (1, 1), (2, 2), (3, 1), (4, 2)";
 
+const INT: Type = Type::Primitive(PrimitiveType::Int);
+const DATE: Type = Type::Primitive(PrimitiveType::Date);
+
+/// A harness over table `t` with required int columns `id` and `cat`.
 async fn insert_harness(
     fixtures: &FixtureCatalog,
-    fields: impl IntoIterator<Item = (&'static str, Transform)>,
+    partition_fields: impl IntoIterator<Item = (&'static str, Transform)>,
     properties: &[(&str, &str)],
 ) -> Result<IcebergTestHarness, Box<dyn Error>> {
+    harness_with_columns(
+        fixtures,
+        [("id", INT), ("cat", INT)],
+        partition_fields,
+        properties,
+    )
+    .await
+}
+
+/// A harness over table `t` with the given required columns.
+async fn harness_with_columns(
+    fixtures: &FixtureCatalog,
+    columns: impl IntoIterator<Item = (&'static str, Type)>,
+    partition_fields: impl IntoIterator<Item = (&'static str, Transform)>,
+    properties: &[(&str, &str)],
+) -> Result<IcebergTestHarness, Box<dyn Error>> {
+    let fields = (1..)
+        .zip(columns)
+        .map(|(id, (name, data_type))| NestedField::required(id, name, data_type).into());
     let mut table = fixtures.table(
         TableIdent::from_strs(["default", "t"])?,
-        Schema::builder()
-            .with_fields(vec![
-                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
-                    .into(),
-                NestedField::required(2, "cat", Type::Primitive(PrimitiveType::Int))
-                    .into(),
-            ])
-            .build()?,
+        Schema::builder().with_fields(fields).build()?,
     );
-    for (source, transform) in fields {
+    for (source, transform) in partition_fields {
         table = table.partition_by(source, transform);
     }
     for &(key, value) in properties {
         table = table.property(key, value);
     }
+    create_in_harness(fixtures, table).await
+}
+
+/// Creates `table` in `fixtures` and returns a harness over its catalog.
+async fn create_in_harness(
+    fixtures: &FixtureCatalog,
+    table: TableBuilder,
+) -> Result<IcebergTestHarness, Box<dyn Error>> {
     table.create().await?;
     Ok(IcebergTestHarness::builder()
         .with_catalog(
@@ -612,8 +640,8 @@ async fn sorts_partitioned_writes_by_partition_without_fanout()
     insta::assert_snapshot!(plan, @r#"
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-        SortExec: expr=[cat@1 ASC NULLS LAST], preserve_partitioning=[false]
-          ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+        ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
+          SortExec: expr=[column2@1 ASC NULLS LAST], preserve_partitioning=[false]
             DataSourceExec: partitions=1, partition_sizes=[1]
     "#);
     insta::assert_snapshot!(rows, @r"
@@ -645,10 +673,11 @@ async fn sorts_each_input_partition_without_fanout() -> Result<(), Box<dyn Error
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-          SortExec: expr=[cat@1 ASC NULLS LAST], preserve_partitioning=[true]
-            ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
-              UnionExec
+          ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
+            UnionExec
+              SortExec: expr=[column2@1 ASC NULLS LAST], preserve_partitioning=[false]
                 DataSourceExec: partitions=1, partition_sizes=[1]
+              SortExec: expr=[column2@1 ASC NULLS LAST], preserve_partitioning=[false]
                 DataSourceExec: partitions=1, partition_sizes=[1]
     "#);
     insta::assert_snapshot!(rows, @r"
@@ -663,6 +692,34 @@ async fn sorts_each_input_partition_without_fanout() -> Result<(), Box<dyn Error
     ");
 
     Ok(())
+}
+
+/// The partition value and row count of each data file of table `t`, which is
+/// partitioned by one integer field.
+async fn files_by_int_partition(
+    fixtures: &FixtureCatalog,
+) -> Result<Vec<(Option<i32>, u64)>, Box<dyn Error>> {
+    let table = fixtures
+        .catalog()
+        .load_table(&TableIdent::from_strs(["default", "t"])?)
+        .await?;
+    let mut files: Vec<_> = table
+        .scan()
+        .build()?
+        .plan_files()
+        .await?
+        .map_ok(|task| {
+            let key = match task.partition().unwrap().fields() {
+                [Some(Literal::Primitive(PrimitiveLiteral::Int(key)))] => Some(*key),
+                [None] => None,
+                _ => panic!("expected one integer partition key"),
+            };
+            (key, task.record_count().unwrap())
+        })
+        .try_collect()
+        .await?;
+    files.sort_unstable();
+    Ok(files)
 }
 
 /// Each input task supplies a row for both truncated keys. Hash distribution
@@ -685,34 +742,17 @@ async fn hash_distributes_writes_by_transformed_partition() -> Result<(), Box<dy
         .query("INSERT INTO iceberg.default.t VALUES (1, 11), (2, 21) UNION ALL VALUES (3, 19), (4, 29)")
         .await?;
 
-    let table = fixtures
-        .catalog()
-        .load_table(&TableIdent::from_strs(["default", "t"])?)
-        .await?;
-    let mut files: Vec<_> = table
-        .scan()
-        .build()?
-        .plan_files()
-        .await?
-        .map_ok(|task| {
-            let [Some(Literal::Primitive(PrimitiveLiteral::Int(key)))] =
-                task.partition().unwrap().fields()
-            else {
-                panic!("expected one integer partition key");
-            };
-            (*key, task.record_count().unwrap())
-        })
-        .try_collect()
-        .await?;
-    files.sort_unstable();
-    assert_eq!(files, [(10, 2), (20, 2)]);
+    assert_eq!(
+        files_by_int_partition(&fixtures).await?,
+        [(Some(10), 2), (Some(20), 2)]
+    );
     insta::assert_snapshot!(plan, @r#"
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-          SortExec: expr=[_partition@2 ASC NULLS LAST], preserve_partitioning=[true]
-            RepartitionExec: partitioning=Hash([_partition@2], 16), input_partitions=2
-              ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat_trunc) as _partition]
+          SortExec: expr=[iceberg_truncate(10, cat@1) ASC NULLS LAST], preserve_partitioning=[true]
+            RepartitionExec: partitioning=Hash([iceberg_truncate(10, cat@1)], 16), input_partitions=2
+              ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
                 UnionExec
                   DataSourceExec: partitions=1, partition_sizes=[1]
                   DataSourceExec: partitions=1, partition_sizes=[1]
@@ -746,7 +786,7 @@ async fn hash_distributes_a_single_input_with_fanout() -> Result<(), Box<dyn Err
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
           RepartitionExec: partitioning=Hash([cat@1], 16), input_partitions=1
-            ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+            ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
               DataSourceExec: partitions=1, partition_sizes=[1]
     "#);
     Ok(())
@@ -769,7 +809,7 @@ async fn reuses_input_order_with_a_void_partition_field() -> Result<(), Box<dyn 
     insta::assert_snapshot!(plan, @r#"
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-        ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat, id_null) as _partition]
+        ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
           SortExec: expr=[column2@1 DESC], preserve_partitioning=[false]
             DataSourceExec: partitions=1, partition_sizes=[1]
     "#);
@@ -807,8 +847,8 @@ async fn reuses_aggregate_distribution_for_a_mixed_partition_spec()
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-          SortExec: expr=[id@0 ASC NULLS LAST, _partition@2 ASC NULLS LAST], preserve_partitioning=[true]
-            ProjectionExec: expr=[id@0 as id, CASE WHEN min(t.cat)@1 IS NOT NULL THEN min(t.cat)@1 ELSE 0 END as cat, iceberg_partition_values(id, cat_trunc) as _partition]
+          SortExec: expr=[id@0 ASC NULLS LAST, iceberg_truncate(10, cat@1) ASC NULLS LAST], preserve_partitioning=[true]
+            ProjectionExec: expr=[id@0 as id, CASE WHEN min(t.cat)@1 IS NOT NULL THEN min(t.cat)@1 ELSE 0 END as cat]
               AggregateExec: mode=FinalPartitioned, gby=[id@0 as id], aggr=[min(t.cat)]
                 RepartitionExec: partitioning=Hash([id@0], 16), input_partitions=2
                   AggregateExec: mode=Partial, gby=[id@0 as id], aggr=[min(t.cat)]
@@ -836,7 +876,7 @@ async fn explicit_none_keeps_input_partitions() -> Result<(), Box<dyn Error>> {
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-          ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+          ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
             UnionExec
               DataSourceExec: partitions=1, partition_sizes=[1]
               DataSourceExec: partitions=1, partition_sizes=[1]
@@ -892,7 +932,7 @@ async fn plans_range_distribution_like_hash() -> Result<(), Box<dyn Error>> {
       CoalescePartitionsExec
         IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
           RepartitionExec: partitioning=Hash([cat@1], 16), input_partitions=2
-            ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+            ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
               UnionExec
                 DataSourceExec: partitions=1, partition_sizes=[1]
                 DataSourceExec: partitions=1, partition_sizes=[1]
@@ -928,7 +968,7 @@ async fn writes_partitioned_tables_unsorted_with_fanout() -> Result<(), Box<dyn 
     insta::assert_snapshot!(plan, @r#"
     DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
       IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
-        ProjectionExec: expr=[column1@0 as id, column2@1 as cat, iceberg_partition_values(cat) as _partition]
+        ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
           DataSourceExec: partitions=1, partition_sizes=[1]
     "#);
     insta::assert_snapshot!(rows, @r"
@@ -972,30 +1012,405 @@ async fn inserts_into_an_unpartitioned_table_without_fanout() -> Result<(), Box<
     Ok(())
 }
 
-/// The writer of a partitioned table needs the partition values, so a write
-/// over input without them fails at planning.
+/// The writer computes partition values from the table's columns by position,
+/// so a partitioned write over any other columns fails at planning, and an
+/// optimizer rule can't replace the input with one either.
 #[tokio::test]
-async fn rejects_partitioned_writes_without_partition_values()
--> Result<(), Box<dyn Error>> {
+async fn rejects_partitioned_writes_of_other_columns() -> Result<(), Box<dyn Error>> {
     let fixtures = FixtureCatalog::try_new().await?;
     let table = fixtures
         .table(
             TableIdent::from_strs(["default", "t"])?,
             Schema::builder()
-                .with_fields(vec![
-                    NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
-                        .into(),
-                ])
+                .with_fields(vec![NestedField::required(1, "id", INT).into()])
                 .build()?,
         )
         .partition_by("id", Transform::Identity)
         .create()
         .await?;
-    let input = Arc::new(EmptyExec::new(table.schema()?));
+    let schema = table.schema()?;
+    let mut fields = schema.fields().to_vec();
+    fields.push(Arc::new(Field::new("extra", DataType::Int32, false)));
+    let other = Arc::new(EmptyExec::new(Arc::new(ArrowSchema::new(fields))));
+    let write = IcebergWriteExec::try_new(
+        table.table().clone(),
+        Arc::new(EmptyExec::new(schema)),
+    )?;
 
-    let error = IcebergWriteExec::try_new(table.table().clone(), input).unwrap_err();
+    for error in [
+        IcebergWriteExec::try_new(table.table().clone(), Arc::clone(&other) as _)
+            .unwrap_err(),
+        replace_children_if_necessary(Arc::new(write), vec![other]).unwrap_err(),
+    ] {
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(error, @r#"
+            Error during planning: Input schema is not compatible with Iceberg table schema.
+            Expected schema: Field { "id": Int32 }
+            Input schema: Field { "id": Int32 }, Field { "extra": Int32 }
+            "#);
+        }
+    }
 
-    insta::assert_snapshot!(error, @"Error during planning: Writing partitioned table default.t requires a '_partition' column; add it with project_with_partition");
+    Ok(())
+}
+
+/// A `NOT NULL` source, here literals, fits a partitioned table's optional
+/// columns, as it does an unpartitioned table's (#27).
+#[tokio::test]
+async fn inserts_a_not_null_source_into_optional_partitioned_columns()
+-> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::optional(1, "id", INT).into(),
+            NestedField::optional(2, "category", Type::Primitive(PrimitiveType::String))
+                .into(),
+        ])
+        .build()?;
+    let table = fixtures
+        .table(TableIdent::from_strs(["default", "t"])?, schema)
+        .partition_by("category", Transform::Identity);
+    let harness = create_in_harness(&fixtures, table).await?;
+
+    harness
+        .query(
+            "INSERT INTO iceberg.default.t SELECT 1, 'books' UNION ALL SELECT 2, 'games'",
+        )
+        .await?;
+
+    let (_, rows) = harness
+        .query("SELECT * FROM iceberg.default.t ORDER BY id")
+        .await?;
+    insta::assert_snapshot!(rows, @"
+    +----+----------+
+    | id | category |
+    +----+----------+
+    | 1  | books    |
+    | 2  | games    |
+    +----+----------+
+    ");
+
+    Ok(())
+}
+
+/// `iceberg_month` keeps its input's order, so input already sorted by the
+/// source column, in either direction, needs no sort by partition.
+/// `iceberg_bucket` doesn't keep it.
+#[tokio::test]
+async fn reuses_an_input_order_the_transform_keeps() -> Result<(), Box<dyn Error>> {
+    let mut plans = Vec::new();
+    for (transform, order) in [
+        (Transform::Month, "ASC"),
+        (Transform::Month, "DESC"),
+        (Transform::Bucket(4), "ASC"),
+    ] {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let harness = harness_with_columns(
+            &fixtures,
+            [("id", INT), ("d", DATE)],
+            [("d", transform)],
+            &[("write.datafusion.fanout.enabled", "false")],
+        )
+        .await?;
+        let (plan, _) = harness
+            .query(&format!(
+                "INSERT INTO iceberg.default.t SELECT * FROM (VALUES
+                 (1, DATE '2017-12-01'), (2, DATE '2017-11-16'), (3, DATE '2017-11-30'))
+                 ORDER BY column2 {order}"
+            ))
+            .await?;
+        plans.push(plan);
+    }
+
+    insta::assert_snapshot!(plans.join("\n"), @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: d: required date])
+      IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+        ProjectionExec: expr=[column1@0 as id, column2@1 as d]
+          SortExec: expr=[column2@1 ASC NULLS LAST], preserve_partitioning=[false]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: d: required date])
+      IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+        ProjectionExec: expr=[column1@0 as id, column2@1 as d]
+          SortExec: expr=[column2@1 DESC], preserve_partitioning=[false]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: d: required date])
+      IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+        SortExec: expr=[iceberg_bucket(4, d@1) ASC NULLS LAST], preserve_partitioning=[false]
+          ProjectionExec: expr=[column1@0 as id, column2@1 as d]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+
+    Ok(())
+}
+
+/// Input sorted by `d, id` is sorted by `iceberg_month(d)`, but not by `id`
+/// within a month, so a table partitioned by both still needs a sort: without
+/// it, the rows of `id` 1 would be apart and the clustered writer would fail.
+#[tokio::test]
+async fn sorts_by_every_partition_field_within_a_kept_order() -> Result<(), Box<dyn Error>>
+{
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = harness_with_columns(
+        &fixtures,
+        [("id", INT), ("d", DATE)],
+        [("d", Transform::Month), ("id", Transform::Identity)],
+        &[("write.datafusion.fanout.enabled", "false")],
+    )
+    .await?;
+
+    let (plan, _) = harness
+        .query(
+            "INSERT INTO iceberg.default.t SELECT * FROM (VALUES
+             (1, DATE '2017-11-01'), (2, DATE '2017-11-02'), (1, DATE '2017-11-03'))
+             ORDER BY column2, column1",
+        )
+        .await?;
+    insta::assert_snapshot!(plan, @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: d: required date])
+      IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+        SortExec: expr=[iceberg_month(d@1) ASC NULLS LAST, id@0 ASC NULLS LAST], preserve_partitioning=[false]
+          ProjectionExec: expr=[column1@0 as id, column2@1 as d]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+    let (_, rows) = harness
+        .query("SELECT * FROM iceberg.default.t ORDER BY d")
+        .await?;
+    insta::assert_snapshot!(rows, @"
+    +----+------------+
+    | id | d          |
+    +----+------------+
+    | 1  | 2017-11-01 |
+    | 2  | 2017-11-02 |
+    | 1  | 2017-11-03 |
+    +----+------------+
+    ");
+
+    Ok(())
+}
+
+/// A table's own `_partition` column is a column like any other to the writer.
+/// The test checks the data files instead of reading the rows back, because
+/// iceberg-rust reserves the name for a metadata column and can't read it.
+#[tokio::test]
+async fn partitions_by_a_column_named_partition() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = harness_with_columns(
+        &fixtures,
+        [("id", INT), ("_partition", INT)],
+        [("_partition", Transform::Truncate(10))],
+        &[],
+    )
+    .await?;
+
+    harness
+        .query("INSERT INTO iceberg.default.t VALUES (1, 11), (2, 21), (3, 19)")
+        .await?;
+
+    assert_eq!(
+        files_by_int_partition(&fixtures).await?,
+        [(Some(10), 2), (Some(20), 1)]
+    );
+
+    Ok(())
+}
+
+/// When the insert's input ends in a projection that renames and reorders
+/// columns, the partition values and keys must come from the columns written,
+/// not from the columns at those positions in the projection's input (#35).
+#[tokio::test]
+async fn partitions_by_the_written_columns_through_a_reordering_projection()
+-> Result<(), Box<dyn Error>> {
+    let mut plans = Vec::new();
+    for properties in [
+        &[][..],
+        &[
+            ("write.distribution-mode", "hash"),
+            ("write.datafusion.fanout.enabled", "false"),
+        ],
+    ] {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let harness = harness_with_columns(
+            &fixtures,
+            [("id", INT), ("val", INT)],
+            [("id", Transform::Identity)],
+            properties,
+        )
+        .await?;
+        let (plan, _) = harness
+            .query(
+                "INSERT INTO iceberg.default.t
+                 SELECT column2 AS id, column1 AS val
+                 FROM (VALUES (1, 100), (2, 200))",
+            )
+            .await?;
+        plans.push(plan);
+
+        assert_eq!(
+            files_by_int_partition(&fixtures).await?,
+            [(Some(100), 1), (Some(200), 1)]
+        );
+        // The filter skips files by their partition values, so it finds the row
+        // only if they are right.
+        let (_, rows) = harness
+            .query("SELECT * FROM iceberg.default.t WHERE id = 100")
+            .await?;
+        insta::allow_duplicates! {
+            insta::assert_snapshot!(rows, @"
+            +-----+-----+
+            | id  | val |
+            +-----+-----+
+            | 100 | 1   |
+            +-----+-----+
+            ");
+        }
+    }
+    insta::assert_snapshot!(plans.join("\n"), @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: val: required int])
+      IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+        ProjectionExec: expr=[column2@1 as id, column1@0 as val]
+          DataSourceExec: partitions=1, partition_sizes=[1]
+
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: val: required int])
+      IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+        ProjectionExec: expr=[column2@1 as id, column1@0 as val]
+          SortExec: expr=[column2@1 ASC NULLS LAST], preserve_partitioning=[false]
+            DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+
+    Ok(())
+}
+
+/// A partition field can read a column nested in a struct. Its value is null for
+/// a row whose struct is null.
+#[tokio::test]
+async fn partitions_by_a_nested_column() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let address = StructType::new(vec![NestedField::optional(10, "zip", INT).into()]);
+    let schema = Schema::builder()
+        .with_fields(vec![
+            NestedField::required(1, "id", INT).into(),
+            NestedField::optional(2, "address", Type::Struct(address)).into(),
+        ])
+        .build()?;
+    // The default name, `address.zip_trunc`, has a dot, which iceberg-rust can't
+    // write in a manifest until apache/iceberg-rust#3956.
+    let table = fixtures
+        .table(TableIdent::from_strs(["default", "t"])?, schema)
+        .partition_by_named("address.zip", Transform::Truncate(10), "zip_trunc")
+        .property("write.distribution-mode", "hash")
+        .property("write.datafusion.fanout.enabled", "false");
+    let harness = create_in_harness(&fixtures, table).await?;
+
+    let (plan, _) = harness
+        .query(
+            "INSERT INTO iceberg.default.t
+             VALUES (1, named_struct('zip', 11)), (2, named_struct('zip', 21)), (4, NULL)
+             UNION ALL VALUES (3, named_struct('zip', 19))",
+        )
+        .await?;
+
+    insta::assert_snapshot!(plan, @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: address: optional struct<int>])
+      CoalescePartitionsExec
+        IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+          SortExec: expr=[iceberg_truncate(10, get_field(address@1, zip)) ASC NULLS LAST], preserve_partitioning=[true]
+            RepartitionExec: partitioning=Hash([iceberg_truncate(10, get_field(address@1, zip))], 16), input_partitions=2
+              ProjectionExec: expr=[column1@0 as id, column2@1 as address]
+                UnionExec
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+                  DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+    assert_eq!(
+        files_by_int_partition(&fixtures).await?,
+        [(None, 1), (Some(10), 2), (Some(20), 1)]
+    );
+
+    Ok(())
+}
+
+/// The hour of the second timestamp doesn't fit an `i32`. iceberg-rust wraps it
+/// in the partition value, but a sort by `iceberg_hour` fails, and then the
+/// insert commits nothing.
+#[tokio::test]
+async fn fails_to_sort_by_an_out_of_range_transform() -> Result<(), Box<dyn Error>> {
+    let mut outcomes = Vec::new();
+    for fanout in ["true", "false"] {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let harness = harness_with_columns(
+            &fixtures,
+            [
+                ("id", INT),
+                ("ts", Type::Primitive(PrimitiveType::Timestamp)),
+            ],
+            [("ts", Transform::Hour)],
+            &[("write.datafusion.fanout.enabled", fanout)],
+        )
+        .await?;
+        let insert = harness
+            .query(
+                "INSERT INTO iceberg.default.t
+                 SELECT column1, arrow_cast(column2, 'Timestamp(µs)')
+                 FROM (VALUES (1, 0), (2, 7730941132800000000))",
+            )
+            .await;
+        let outcome = match insert {
+            Ok(_) => "ok".to_string(),
+            Err(error) => error.strip_backtrace(),
+        };
+        let files = files_by_int_partition(&fixtures).await?;
+        outcomes.push(format!("fanout={fanout}: {outcome}, files: {files:?}"));
+    }
+
+    insta::assert_snapshot!(outcomes.join("\n"), @"
+    fanout=true: ok, files: [(Some(-2147483648), 1), (Some(0), 1)]
+    fanout=false: Execution error: iceberg_hour is out of range for a value, files: []
+    ");
+
+    Ok(())
+}
+
+/// Iceberg v1 tables keep a dropped partition field as a void one. A table
+/// with no other field is unpartitioned, so writing it needs no sort or exchange.
+#[tokio::test]
+async fn writes_a_table_with_only_void_partition_fields() -> Result<(), Box<dyn Error>> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let harness = insert_harness(
+        &fixtures,
+        [("cat", Transform::Void)],
+        &[
+            ("write.distribution-mode", "hash"),
+            ("write.datafusion.fanout.enabled", "false"),
+        ],
+    )
+    .await?;
+
+    let (plan, _) = harness
+        .query("INSERT INTO iceberg.default.t VALUES (1, 1), (2, 2) UNION ALL VALUES (3, 1), (4, 2)")
+        .await?;
+    insta::assert_snapshot!(plan, @r#"
+    DataSinkExec: sink=IcebergCommitSink(table=default.t, schema=[1: id: required int, 2: cat: required int])
+      CoalescePartitionsExec
+        IcebergWriteExec: table=default.t, result_schema=Schema { fields: [Field { name: "data_files", data_type: LargeBinary }], metadata: {} }
+          ProjectionExec: expr=[column1@0 as id, column2@1 as cat]
+            UnionExec
+              DataSourceExec: partitions=1, partition_sizes=[1]
+              DataSourceExec: partitions=1, partition_sizes=[1]
+    "#);
+    let (_, rows) = harness
+        .query("SELECT * FROM iceberg.default.t ORDER BY id")
+        .await?;
+    insta::assert_snapshot!(rows, @"
+    +----+-----+
+    | id | cat |
+    +----+-----+
+    | 1  | 1   |
+    | 2  | 2   |
+    | 3  | 1   |
+    | 4  | 2   |
+    +----+-----+
+    ");
 
     Ok(())
 }
