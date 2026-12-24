@@ -57,6 +57,7 @@ use iceberg::{
 use iceberg_datafusion::codec::{
     FileIOCodec, FileScanTaskProviderCodec, IcebergPhysicalCodec,
 };
+use iceberg_datafusion::functions::functions;
 use iceberg_datafusion::read::{
     EagerFileScanTaskProvider, FileScanTaskProvider, FileScanTaskProviderContext,
     IcebergDataSource,
@@ -113,6 +114,58 @@ async fn each_partition_runs_alone_in_its_own_session() -> Result<()> {
     0: 2024-01-08 (25000), 2024-01-11 (25000), 2024-01-14 (25000)
     1: 2024-01-09 (25000), 2024-01-12 (25000)
     2: 2024-01-10 (25000), 2024-01-13 (25000)
+    ");
+    Ok(())
+}
+
+/// A partitioned write hashes and sorts its input by `iceberg_*` functions, which
+/// are encoded by name, so a worker must have them registered.
+#[tokio::test]
+async fn a_partitioned_writes_input_needs_the_transform_functions() -> Result<()> {
+    let fixtures = FixtureCatalog::try_new().await?;
+    let int = Type::Primitive(PrimitiveType::Int);
+    fixtures
+        .table(
+            TableIdent::from_strs(["default", "t"]).unwrap(),
+            Schema::builder()
+                .with_fields(vec![NestedField::required(1, "id", int).into()])
+                .build()
+                .unwrap(),
+        )
+        .partition_by("id", Transform::Bucket(4))
+        .property("write.distribution-mode", "hash")
+        .property("write.datafusion.fanout.enabled", "false")
+        .create()
+        .await?;
+    let catalog = IcebergCatalogProvider::catalog_builder(fixtures.catalog())
+        .build()
+        .await
+        .unwrap();
+    let harness = IcebergTestHarness::builder()
+        .with_catalog("iceberg", Arc::new(catalog))
+        .build()
+        .await?;
+    let plan = harness
+        .physical_plan("INSERT INTO iceberg.default.t VALUES (1) UNION ALL VALUES (2)")
+        .await?;
+    let input = Arc::clone(node(&plan, "IcebergWriteExec").children()[0]);
+    let codec = IcebergPhysicalCodec::new(Runtime::current());
+    let worker = SessionContext::new();
+
+    let error = round_trip(&input, &codec, &worker.task_ctx()).unwrap_err();
+    insta::assert_snapshot!(error.strip_backtrace(), @"This feature is not implemented: PhysicalExtensionCodec is not provided for scalar function iceberg_bucket");
+
+    for function in functions() {
+        worker.register_udf(function.as_ref().clone());
+    }
+    let decoded = round_trip(&input, &codec, &worker.task_ctx())?;
+    insta::assert_snapshot!(displayable(decoded.as_ref()).indent(false), @"
+    SortExec: expr=[iceberg_bucket(4, id@0) ASC NULLS LAST], preserve_partitioning=[true]
+      RepartitionExec: partitioning=Hash([iceberg_bucket(4, id@0)], 16), input_partitions=2
+        ProjectionExec: expr=[column1@0 as id]
+          UnionExec
+            DataSourceExec: partitions=1, partition_sizes=[1]
+            DataSourceExec: partitions=1, partition_sizes=[1]
     ");
     Ok(())
 }

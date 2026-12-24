@@ -157,7 +157,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_other_columns() {
+    fn rejects_reordered_columns() {
         let input = ArrowSchema::new(vec![
             Field::new("name", DataType::Utf8, false),
             Field::new("id", DataType::Int32, false),

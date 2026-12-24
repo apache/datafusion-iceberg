@@ -45,7 +45,7 @@ pub struct TableBuilder {
     directory: Arc<TempDir>,
     ident: TableIdent,
     schema: Schema,
-    partition_fields: Vec<(String, Transform)>,
+    partition_fields: Vec<(String, Transform, String)>,
     sort_fields: Vec<(String, SortDirection, NullOrder)>,
     properties: HashMap<String, String>,
 }
@@ -71,12 +71,22 @@ impl TableBuilder {
     /// Partitions the table by `transform` of top-level `column`. The
     /// partition field is named after the column, suffixed with the transform
     /// unless it's the identity, as Iceberg Java names them.
-    pub fn partition_by(
+    pub fn partition_by(self, column: impl Into<String>, transform: Transform) -> Self {
+        let column = column.into();
+        let name = partition_field_name(&column, transform);
+        self.partition_by_named(column, transform, name)
+    }
+
+    /// Like [`Self::partition_by`], but names the partition field `name`.
+    /// `column` can also be nested in a struct, e.g. `address.zip`.
+    pub fn partition_by_named(
         mut self,
         column: impl Into<String>,
         transform: Transform,
+        name: impl Into<String>,
     ) -> Self {
-        self.partition_fields.push((column.into(), transform));
+        self.partition_fields
+            .push((column.into(), transform, name.into()));
         self
     }
 
@@ -105,7 +115,7 @@ impl TableBuilder {
     /// namespace too if needed.
     pub async fn create(self) -> Result<FixtureTable> {
         let mut partition_spec = UnboundPartitionSpec::builder();
-        for (column, transform) in self.partition_fields {
+        for (column, transform, name) in self.partition_fields {
             let source = self.schema.field_by_name(&column).ok_or_else(|| {
                 exec_datafusion_err!("cannot partition by {column}: no such column")
             })?;
@@ -113,7 +123,7 @@ impl TableBuilder {
                 .add_partition_field(
                     UnboundPartitionField::builder()
                         .source_ids(vec![source.id])
-                        .name(partition_field_name(&column, transform))
+                        .name(name)
                         .transform(transform)
                         .build()
                         .map_err(df_err)?,
