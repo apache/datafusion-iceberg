@@ -25,12 +25,13 @@
 //! The functions that keep their input's order declare it, so an input already
 //! sorted by a timestamp needs no other sort for `iceberg_day` of it.
 //!
-//! `iceberg_year`, `iceberg_month` and `iceberg_hour` fail on values about
-//! 245,000 years or more from 1970, where iceberg-rust returns null or wraps.
+//! Some functions fail on values far from 1970, where iceberg-rust returns null
+//! or wraps: `iceberg_hour` from about 245,000 years, and `iceberg_year` and
+//! `iceberg_month` from about 260,000.
 //!
 //! Register [`functions`] in a session to call them from SQL. A distributed engine
 //! must also register them on its workers: plans encode a function by name, so
-//! decoding a partitioned write's input fails without them.
+//! decoding an input distributed or sorted by one fails without them.
 //!
 //! ```
 //! # use datafusion::prelude::SessionContext;
@@ -86,7 +87,7 @@ pub fn functions() -> Vec<Arc<ScalarUDF>> {
 fn udf(kind: Kind) -> Arc<ScalarUDF> {
     Arc::new(ScalarUDF::new_from_impl(TransformFunction {
         kind,
-        // `coerce_types` checks the arguments.
+        // `coerce_types` checks the argument types.
         signature: Signature::user_defined(Volatility::Immutable),
     }))
 }
@@ -359,9 +360,8 @@ mod tests {
         function.evaluate(&batch)?.into_array(values.len())
     }
 
-    /// The examples in the Iceberg spec's appendix B: `34` and `'iceberg'` hash
-    /// to 2017239379 and 1210000089, and 2017-11-16 22:31:08 is in year 47,
-    /// month 574 and hour 419686 since 1970.
+    /// The inputs are examples from the Iceberg spec, which gives the truncated
+    /// values, and the hashes of `34` and `'iceberg'`: 2017239379 and 1210000089.
     #[tokio::test]
     async fn computes_the_iceberg_specs_examples() -> Result<()> {
         let table = query(
@@ -672,7 +672,7 @@ mod tests {
     }
 
     /// A `CASE` doesn't report its type to `output_ordering`. Truncating it must
-    /// still sort, because the integer minimum wraps to the largest value.
+    /// still sort, because the integer minimum wraps to a large positive value.
     #[tokio::test]
     async fn sorts_by_truncate_of_an_expression_without_a_known_type() -> Result<()> {
         let value = "CASE WHEN x < 0 THEN x ELSE x END";

@@ -115,10 +115,11 @@ impl IcebergWriteExec {
     ///
     /// # Errors
     ///
-    /// Planning fails if a partitioned table's input has other columns or a
-    /// write property has an invalid value. `write.datafusion.fanout.enabled`
-    /// accepts `true` and `false`. `write.distribution-mode` accepts `none`,
-    /// `hash`, and `range` (case-insensitive).
+    /// Planning fails if a partitioned table's input doesn't have the columns
+    /// described above or a write property has an invalid value.
+    /// `write.datafusion.fanout.enabled` accepts `true` and `false`.
+    /// `write.distribution-mode` accepts `none`, `hash`, and `range`
+    /// (case-insensitive).
     pub fn try_new(table: Table, input: Arc<dyn ExecutionPlan>) -> Result<Self> {
         let (required_distribution, required_ordering) =
             Self::partition_requirements(&table, &input)?;

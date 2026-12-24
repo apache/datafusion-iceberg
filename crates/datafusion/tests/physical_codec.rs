@@ -118,7 +118,7 @@ async fn each_partition_runs_alone_in_its_own_session() -> Result<()> {
     Ok(())
 }
 
-/// A partitioned write hashes and sorts its input by `iceberg_*` functions, which
+/// A partitioned write can hash and sort its input by `iceberg_*` functions. They
 /// are encoded by name, so a worker must have them registered.
 #[tokio::test]
 async fn a_partitioned_writes_input_needs_the_transform_functions() -> Result<()> {
