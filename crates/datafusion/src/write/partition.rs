@@ -27,7 +27,9 @@ use datafusion::functions::core::get_field;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::expressions::{Literal, col};
 use iceberg::arrow::{schema_to_arrow_schema, strip_metadata_from_schema};
-use iceberg::spec::{NestedFieldRef, PartitionSpec, Schema as IcebergSchema, Type};
+use iceberg::spec::{
+    NestedFieldRef, PartitionSpec, Schema as IcebergSchema, Transform, Type,
+};
 
 use crate::functions::{call, transform_expr};
 use crate::to_datafusion_error;
@@ -72,10 +74,12 @@ pub(crate) fn partition_keys(
 ) -> Result<Vec<Arc<dyn PhysicalExpr>>> {
     let mut keys = Vec::with_capacity(spec.fields().len());
     for field in spec.fields() {
-        let source = source_column(table_schema, field.source_id, input_schema)?;
-        if let Some(key) = transform_expr(&field.transform, source, input_schema)? {
-            keys.push(key);
+        // Checked first, because a void field's source column may have been dropped.
+        if field.transform == Transform::Void {
+            continue;
         }
+        let source = source_column(table_schema, field.source_id, input_schema)?;
+        keys.push(transform_expr(&field.transform, source, input_schema)?);
     }
     Ok(keys)
 }
@@ -127,9 +131,7 @@ mod tests {
     use datafusion::arrow::buffer::NullBuffer;
     use datafusion::arrow::datatypes::{DataType, Field};
     use iceberg::arrow::PartitionValueCalculator;
-    use iceberg::spec::{
-        ListType, MapType, NestedField, PrimitiveType, StructType, Transform,
-    };
+    use iceberg::spec::{ListType, MapType, NestedField, PrimitiveType, StructType};
 
     use super::*;
 
@@ -259,6 +261,29 @@ mod tests {
         Expected schema: Field { "c": Map("key_value": non-null Struct("key": non-null Int32, "value": non-null Int32), unsorted) }
         Input schema: Field { "c": Map("key_value": non-null Struct("key": non-null Int32, "value": Int32), unsorted) }
         "#);
+    }
+
+    /// A v1 table keeps a dropped partition field as a void one, and the field's
+    /// source column can then be dropped too.
+    #[test]
+    fn a_void_field_needs_no_source_column() {
+        let id = NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int));
+        let table_schema = IcebergSchema::builder()
+            .with_fields(vec![id.into()])
+            .build()
+            .unwrap();
+        let spec = PartitionSpec::builder(Arc::new(id_and_name()))
+            .add_partition_field("name", "name_null", Transform::Void)
+            .unwrap()
+            .add_partition_field("id", "id", Transform::Identity)
+            .unwrap()
+            .build()
+            .unwrap();
+        let input_schema = schema_to_arrow_schema(&table_schema).unwrap();
+
+        let keys = partition_keys(&spec, &table_schema, &input_schema).unwrap();
+
+        assert_eq!(keys, [col("id", &input_schema).unwrap()]);
     }
 
     /// The keys of every transform hold the values the writer computes with

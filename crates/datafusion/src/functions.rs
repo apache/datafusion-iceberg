@@ -28,7 +28,9 @@
 //! `iceberg_year`, `iceberg_month` and `iceberg_hour` fail on values about
 //! 245,000 years or more from 1970, where iceberg-rust returns null or wraps.
 //!
-//! Register [`functions`] in a session to call them from SQL:
+//! Register [`functions`] in a session to call them from SQL. A distributed engine
+//! must also register them on its workers: plans encode a function by name, so
+//! decoding a partitioned write's input fails without them.
 //!
 //! ```
 //! # use datafusion::prelude::SessionContext;
@@ -89,28 +91,27 @@ fn udf(kind: Kind) -> Arc<ScalarUDF> {
     }))
 }
 
-/// `transform` applied to `source`, an expression over `schema`, or `None` for
-/// `void`, whose value is null in every row.
+/// `transform` applied to `source`, an expression over `schema`. Fails for
+/// `void`, whose value doesn't depend on a source, and for unknown transforms.
 pub(crate) fn transform_expr(
     transform: &Transform,
     source: Arc<dyn PhysicalExpr>,
     schema: &ArrowSchema,
-) -> Result<Option<Arc<dyn PhysicalExpr>>> {
+) -> Result<Arc<dyn PhysicalExpr>> {
     let width = |n: u32| Arc::new(Literal::new(ScalarValue::Int64(Some(n.into()))));
     let (kind, args): (_, Vec<Arc<dyn PhysicalExpr>>) = match *transform {
-        Transform::Identity => return Ok(Some(source)),
-        Transform::Void => return Ok(None),
+        Transform::Identity => return Ok(source),
         Transform::Bucket(n) => (Kind::Bucket, vec![width(n), source]),
         Transform::Truncate(w) => (Kind::Truncate, vec![width(w), source]),
         Transform::Year => (Kind::Year, vec![source]),
         Transform::Month => (Kind::Month, vec![source]),
         Transform::Day => (Kind::Day, vec![source]),
         Transform::Hour => (Kind::Hour, vec![source]),
-        Transform::Unknown => {
-            return not_impl_err!("Unknown Iceberg partition transform");
+        Transform::Void | Transform::Unknown => {
+            return not_impl_err!("The Iceberg transform {transform} as an expression");
         }
     };
-    call(udf(kind), args, schema).map(Some)
+    call(udf(kind), args, schema)
 }
 
 /// A call of `function` on `args`, expressions over `schema`.
@@ -470,11 +471,18 @@ mod tests {
     }
 
     #[test]
-    fn rejects_the_unknown_transform() -> Result<()> {
+    fn rejects_transforms_without_a_function() -> Result<()> {
         let schema = ArrowSchema::new(vec![Field::new("v", DataType::Utf8, true)]);
         let source = col("v", &schema)?;
-        let error = transform_expr(&Transform::Unknown, source, &schema).unwrap_err();
-        insta::assert_snapshot!(error.strip_backtrace(), @"This feature is not implemented: Unknown Iceberg partition transform");
+        let errors = [Transform::Void, Transform::Unknown].map(|transform| {
+            transform_expr(&transform, Arc::clone(&source), &schema)
+                .unwrap_err()
+                .strip_backtrace()
+        });
+        insta::assert_snapshot!(errors.join("\n"), @"
+        This feature is not implemented: The Iceberg transform void as an expression
+        This feature is not implemented: The Iceberg transform unknown as an expression
+        ");
         Ok(())
     }
 
