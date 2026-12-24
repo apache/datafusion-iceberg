@@ -17,6 +17,7 @@
 
 mod provider;
 mod schema;
+mod session;
 
 pub use provider::{
     IcebergCatalogProvider, IcebergCatalogProviderBuilder, IcebergStaticCatalogBuilder,
