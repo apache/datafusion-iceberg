@@ -72,16 +72,15 @@ pub(crate) fn partition_keys(
     table_schema: &IcebergSchema,
     input_schema: &ArrowSchema,
 ) -> Result<Vec<Arc<dyn PhysicalExpr>>> {
-    let mut keys = Vec::with_capacity(spec.fields().len());
-    for field in spec.fields() {
-        // Checked first, because a void field's source column may have been dropped.
-        if field.transform == Transform::Void {
-            continue;
-        }
-        let source = source_column(table_schema, field.source_id, input_schema)?;
-        keys.push(transform_expr(&field.transform, source, input_schema)?);
-    }
-    Ok(keys)
+    spec.fields()
+        .iter()
+        // A void field's source column may have been dropped, so don't look it up.
+        .filter(|field| field.transform != Transform::Void)
+        .map(|field| {
+            let source = source_column(table_schema, field.source_id, input_schema)?;
+            transform_expr(&field.transform, source, input_schema)
+        })
+        .collect()
 }
 
 /// The column of field `id`, read with `get_field` if it is nested in structs.
