@@ -230,6 +230,21 @@ impl FixtureTable {
         Append::new(self)
     }
 
+    /// Adds `schema` and sets it as the table's current schema.
+    pub async fn set_current_schema(&mut self, schema: Schema) -> Result<()> {
+        let metadata = self
+            .table
+            .metadata()
+            .clone()
+            .into_builder(Some(self.metadata_location()?.to_string()))
+            .add_current_schema(schema)
+            .map_err(df_err)?
+            .build()
+            .map_err(df_err)?
+            .metadata;
+        self.commit(metadata).await
+    }
+
     /// Makes `metadata` the table's current metadata.
     ///
     /// iceberg-rust's catalogs only accept commits built from transaction
