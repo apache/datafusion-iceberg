@@ -29,6 +29,7 @@ use iceberg::spec::{
     UnboundPartitionField, UnboundPartitionSpec,
 };
 use iceberg::table::Table;
+use iceberg::transaction::{ApplyTransactionAction, Transaction, UpdateSchemaAction};
 use iceberg::{Catalog, MetadataLocation, TableCreation, TableIdent};
 use tempfile::TempDir;
 
@@ -230,6 +231,64 @@ impl FixtureTable {
         Append::new(self)
     }
 
+    /// Applies a schema change through `iceberg`'s `Transaction::update_schema`
+    /// without writing a new snapshot.
+    pub async fn update_schema(
+        &mut self,
+        change: impl FnOnce(UpdateSchemaAction) -> UpdateSchemaAction,
+    ) -> Result<()> {
+        let tx = Transaction::new(&self.table);
+        let tx = change(tx.update_schema()).apply(tx).map_err(df_err)?;
+        self.table = tx.commit(self.catalog.as_ref()).await.map_err(df_err)?;
+        Ok(())
+    }
+
+    /// Renames top-level column `from` to `to`, keeping its field id, without
+    /// writing a new snapshot.
+    ///
+    /// iceberg-rust's `UpdateSchemaAction` doesn't support renaming columns yet,
+    /// so this commits the updated metadata through [`Self::commit`].
+    pub async fn rename_column(&mut self, from: &str, to: &str) -> Result<()> {
+        let metadata = self.table.metadata();
+        let current = metadata.current_schema();
+        let fields = current.as_struct().fields();
+        if !fields.iter().any(|field| field.name == from) {
+            return exec_err!("cannot rename {from}: no such column");
+        }
+        if from == to {
+            return Ok(());
+        }
+        if fields.iter().any(|field| field.name == to) {
+            return exec_err!("cannot rename {from} to {to}: column {to} already exists");
+        }
+        let renamed_fields = fields
+            .iter()
+            .map(|field| {
+                if field.name == from {
+                    let mut renamed = (**field).clone();
+                    renamed.name = to.to_string();
+                    Arc::new(renamed)
+                } else {
+                    Arc::clone(field)
+                }
+            })
+            .collect::<Vec<_>>();
+        let schema = Schema::builder()
+            .with_fields(renamed_fields)
+            .with_identifier_field_ids(current.identifier_field_ids())
+            .build()
+            .map_err(df_err)?;
+        let metadata = metadata
+            .clone()
+            .into_builder(Some(self.metadata_location()?.to_string()))
+            .add_current_schema(schema)
+            .map_err(df_err)?
+            .build()
+            .map_err(df_err)?
+            .metadata;
+        self.commit(metadata).await
+    }
+
     /// Makes `metadata` the table's current metadata.
     ///
     /// iceberg-rust's catalogs only accept commits built from transaction
@@ -260,6 +319,134 @@ impl FixtureTable {
             .register_table(&ident, location.to_string())
             .await
             .map_err(df_err)?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::arrow::array::{Int32Array, RecordBatch, StringArray};
+    use iceberg::TableIdent;
+    use iceberg::spec::{NestedField, PrimitiveType, Schema, Type};
+    use iceberg::transaction::AddColumn;
+
+    use super::*;
+    use crate::FixtureCatalog;
+
+    async fn create_sample_table() -> Result<FixtureTable> {
+        let fixtures = FixtureCatalog::try_new().await?;
+        let ident = TableIdent::from_strs(["ns", "t"]).map_err(df_err)?;
+        let schema = Schema::builder()
+            .with_fields(vec![
+                NestedField::required(1, "id", Type::Primitive(PrimitiveType::Int))
+                    .into(),
+                NestedField::optional(2, "name", Type::Primitive(PrimitiveType::String))
+                    .into(),
+            ])
+            .build()
+            .map_err(df_err)?;
+        let mut table = fixtures.table(ident, schema).create().await?;
+        let batch = RecordBatch::try_new(
+            table.schema()?,
+            vec![
+                Arc::new(Int32Array::from(vec![1])),
+                Arc::new(StringArray::from(vec!["alice"])),
+            ],
+        )?;
+        table.append().file(batch).commit().await?;
+        Ok(table)
+    }
+
+    #[tokio::test]
+    async fn update_schema_adds_deletes_and_readds_with_fresh_field_id() -> Result<()> {
+        let mut table = create_sample_table().await?;
+        let initial_schema_id = table.table().metadata().current_schema_id();
+
+        table
+            .update_schema(|u| {
+                u.add_column(AddColumn::optional(
+                    "extra",
+                    Type::Primitive(PrimitiveType::String),
+                ))
+            })
+            .await?;
+        let after_add = table.table().metadata();
+        assert_eq!(after_add.current_snapshot_id(), Some(1));
+        assert_eq!(
+            after_add.current_snapshot().unwrap().schema_id(),
+            Some(initial_schema_id)
+        );
+        assert_ne!(after_add.current_schema_id(), initial_schema_id);
+        let original_extra_id = after_add
+            .current_schema()
+            .field_by_name("extra")
+            .unwrap()
+            .id;
+
+        table.update_schema(|u| u.delete_column("extra")).await?;
+        assert!(
+            table
+                .table()
+                .metadata()
+                .current_schema()
+                .field_by_name("extra")
+                .is_none()
+        );
+
+        table
+            .update_schema(|u| {
+                u.add_column(AddColumn::optional(
+                    "extra",
+                    Type::Primitive(PrimitiveType::String),
+                ))
+            })
+            .await?;
+        let after_readd = table.table().metadata();
+        assert_eq!(after_readd.current_snapshot_id(), Some(1));
+        let readded_extra_id = after_readd
+            .current_schema()
+            .field_by_name("extra")
+            .unwrap()
+            .id;
+        assert!(readded_extra_id > original_extra_id);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rename_column_preserves_field_id_and_updates_current_schema() -> Result<()> {
+        let mut table = create_sample_table().await?;
+        let before = table.table().metadata().clone();
+        let old_id = before.current_schema().field_by_name("name").unwrap().id;
+
+        table.rename_column("name", "full_name").await?;
+
+        let after = table.table().metadata();
+        assert_ne!(after.current_schema_id(), before.current_schema_id());
+        assert_eq!(after.current_snapshot_id(), Some(1));
+        assert_eq!(
+            after.current_snapshot().unwrap().schema_id(),
+            Some(before.current_schema_id())
+        );
+        assert!(after.current_schema().field_by_name("name").is_none());
+        let renamed = after
+            .current_schema()
+            .field_by_name("full_name")
+            .expect("renamed column should exist");
+        assert_eq!(renamed.id, old_id);
+        assert!(
+            after
+                .schema_by_id(before.current_schema_id())
+                .and_then(|s| s.field_by_name("name"))
+                .is_some()
+        );
+
+        // Renaming to the same name is a no-op.
+        let schema_id = after.current_schema_id();
+        table.rename_column("full_name", "full_name").await?;
+        assert_eq!(table.table().metadata().current_schema_id(), schema_id);
+
+        assert!(table.rename_column("missing", "x").await.is_err());
+        assert!(table.rename_column("full_name", "id").await.is_err());
         Ok(())
     }
 }

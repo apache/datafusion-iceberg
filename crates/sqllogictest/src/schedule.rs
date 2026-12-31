@@ -151,7 +151,8 @@ mod tests {
             config.engines["df"],
             EngineConfig::Datafusion {
                 catalog: None,
-                taxi: false
+                taxi: false,
+                schema_evolution: false,
             }
         ));
         assert_eq!(config.steps.len(), 1);

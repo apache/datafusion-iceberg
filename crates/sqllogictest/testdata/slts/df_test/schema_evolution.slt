@@ -1,0 +1,148 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Scans of tables whose schema changed after their last write, with no write
+# since. The four tables are created by the engine with rows written under the
+# initial schema and then evolved without writing a new snapshot.
+
+# --- Column added: (id, name) -> (id, name, c) ---
+
+# SELECT * returns the newly added column as NULL for every existing row.
+query ITT
+SELECT * FROM column_added ORDER BY id
+----
+1 alice NULL
+2 bob NULL
+3 charlie NULL
+
+# Projecting only the newly added column preserves the row count with NULLs.
+query T
+SELECT c FROM column_added
+----
+NULL
+NULL
+NULL
+
+# WHERE c IS NULL matches every existing row.
+query IT
+SELECT id, c FROM column_added WHERE c IS NULL ORDER BY id
+----
+1 NULL
+2 NULL
+3 NULL
+
+# WHERE c = <value>, WHERE c != <value>, and WHERE c IS NOT NULL match no rows.
+query IT
+SELECT id, c FROM column_added WHERE c = 'x' ORDER BY id
+----
+
+query IT
+SELECT id, c FROM column_added WHERE c != 'x' ORDER BY id
+----
+
+query IT
+SELECT id, c FROM column_added WHERE c IS NOT NULL ORDER BY id
+----
+
+# --- Column dropped: (id, name, dropped) -> (id, name) ---
+
+# SELECT * no longer returns the dropped column.
+query IT
+SELECT * FROM column_dropped ORDER BY id
+----
+1 alice
+2 bob
+3 charlie
+
+# Selecting or filtering by the dropped column fails with a column-not-found error.
+query error DataFusion error: Schema error: No field named dropped
+SELECT dropped FROM column_dropped
+
+query error DataFusion error: Schema error: No field named dropped
+SELECT id FROM column_dropped WHERE dropped = 'old1'
+
+# Filtering on remaining columns works.
+query IT
+SELECT id, name FROM column_dropped WHERE name = 'bob'
+----
+2 bob
+
+# --- Column dropped and added back under the same name: val (id 3) -> val (id 4) ---
+
+# The re-added column reads as NULL, not the old column's values.
+query ITT
+SELECT * FROM column_readded ORDER BY id
+----
+1 alice NULL
+2 bob NULL
+3 charlie NULL
+
+# Projecting only the re-added column returns NULL for every row.
+query T
+SELECT val FROM column_readded
+----
+NULL
+NULL
+NULL
+
+# WHERE val IS NULL matches every row, and filtering by an old value matches none.
+query IT
+SELECT id, val FROM column_readded WHERE val IS NULL ORDER BY id
+----
+1 NULL
+2 NULL
+3 NULL
+
+query IT
+SELECT id, val FROM column_readded WHERE val = 'old1' ORDER BY id
+----
+
+# --- Column renamed: (id, old_name) -> (id, new_name) ---
+
+# Values read back under the new column name.
+query IT
+SELECT * FROM column_renamed ORDER BY id
+----
+1 alice
+2 bob
+3 charlie
+
+query T
+SELECT new_name FROM column_renamed ORDER BY new_name
+----
+alice
+bob
+charlie
+
+# Predicates against the renamed column match the existing values.
+query IT
+SELECT id, new_name FROM column_renamed WHERE new_name = 'bob'
+----
+2 bob
+
+query I
+SELECT id FROM column_renamed WHERE new_name = 'charlie'
+----
+3
+
+query IT
+SELECT id, new_name FROM column_renamed WHERE new_name = 'nobody'
+----
+
+# Selecting the old name fails with a column-not-found error.
+query error DataFusion error: Schema error: No field named old_name
+SELECT old_name FROM column_renamed

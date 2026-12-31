@@ -127,6 +127,7 @@ Library code returns `datafusion::error::Result`. Convert iceberg errors with `t
   - `test_binary_table`
   - `test_encrypted_round_trip`: format V3, encrypted with in-memory KMS key `test-master-key`
   - `taxi`: the test tools' Taxi table, registered in DataFusion's default catalog as a detached `IcebergTableProvider`, so SQL addresses it as `taxi`. Only schedules whose engine sets `taxi = true` get it, e.g. `df = { type = "datafusion", taxi = true }`, because building it costs about a second per schedule
+  - `column_added`, `column_dropped`, `column_readded`, `column_renamed`: tables built with `iceberg-datafusion-test-tools` whose schemas changed after their last write, registered in DataFusion's default catalog as catalog-backed `IcebergTableProvider`s. Only schedules whose engine sets `schema_evolution = true` get them
 
   All other tables are created by `CREATE TABLE` inside the `.slt` files.
 - Several `.slt` files assert `EXPLAIN` output, such as `DataSourceExec: format=iceberg, projection=[...], predicate=..., fetch=...`. Changes to `IcebergDataSource::fmt_as`, to pushdown, or to the DataFusion version require updating those expectations by hand; the harness has no auto-complete mode.
